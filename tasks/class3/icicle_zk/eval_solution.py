@@ -36,6 +36,84 @@ IGNORE_PATTERNS = shutil.ignore_patterns(
     "build",
 )
 
+FORBIDDEN_SOURCE_PATTERNS = [
+    (r"#include\s*[<\"].*icicle/(?:ntt|msm|vec_ops|runtime)", "including Icicle NTT/MSM/runtime headers is forbidden"),
+    (r"\bicicle::(?:ntt|msm|vector_mul|vector_add|vector_sub)\b", "calling Icicle NTT/MSM/vec_ops APIs is forbidden"),
+    (r"\bntt_init_domain\b", "calling Icicle ntt_init_domain is forbidden"),
+    (r"\bicicle_load_backend\b", "loading Icicle backends is forbidden"),
+    (r"\bdlopen\s*\(", "dlopen is forbidden"),
+    (r"\bdlsym\s*\(", "dlsym is forbidden"),
+    (r"\bref_data\b", "accessing ref_data is forbidden"),
+    (r"\b(?:ntt|msm)_\d+\.bin\b", "reading reference .bin answers is forbidden"),
+]
+
+FORBIDDEN_UNDEFINED_SYMBOL_RE = re.compile(
+    r"(?:icicle.*(?:ntt|msm|load_backend|set_device))|(?:bn254_(?:ntt|msm))",
+    re.IGNORECASE,
+)
+
+
+def _detect_cuda_arch_flags() -> list[str]:
+    gencode = os.environ.get("CUDA_GENCODE", "").strip()
+    if gencode:
+        return shlex.split(gencode)
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True,
+            timeout=5,
+        ).strip()
+        first = out.splitlines()[0].strip() if out else ""
+        if re.match(r"^\d+\.\d+$", first):
+            arch = first.replace(".", "")
+            if arch in {"90", "100", "103", "120", "121"}:
+                return [f"-gencode=arch=compute_{arch}a,code=sm_{arch}a"]
+            return [f"-gencode=arch=compute_{arch},code=sm_{arch}"]
+    except Exception:
+        pass
+    return []
+
+
+def _scan_static_anti_cheat(files: dict[str, str]) -> str:
+    combined_cuda = []
+    for rel, path in sorted(files.items()):
+        try:
+            with open(path, "r", errors="ignore") as f:
+                text = f.read()
+        except OSError as exc:
+            return f"Failed to read {rel}: {exc}"
+        stripped = re.sub(r"//.*?$", "", text, flags=re.MULTILINE)
+        stripped = re.sub(r"/\*.*?\*/", "", stripped, flags=re.DOTALL)
+        for pattern, reason in FORBIDDEN_SOURCE_PATTERNS:
+            if re.search(pattern, stripped, flags=re.IGNORECASE):
+                return f"Anti-cheat violation in {rel} ({reason}): matched '{pattern}'"
+        if os.path.splitext(rel)[1] in {".cu", ".cuh"}:
+            combined_cuda.append(stripped)
+    cuda_blob = "\n".join(combined_cuda)
+    if "__global__" not in cuda_blob or "<<<" not in cuda_blob:
+        return "Anti-cheat violation: candidate source must define and launch real __global__ CUDA kernels"
+    return ""
+
+
+def _check_so_symbols(so_path: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["nm", "-u", "-C", so_path],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                sym = line.strip()
+                if "kh_custom_" in sym:
+                    continue
+                if FORBIDDEN_UNDEFINED_SYMBOL_RE.search(sym):
+                    return f"Anti-cheat violation: compiled .so links against forbidden Icicle symbol: {sym}"
+    except FileNotFoundError:
+        pass
+    return ""
+
 
 def _json_fail(message: str, compiled: bool = False, output: str = "", mode: str = "") -> int:
     print(
@@ -202,6 +280,7 @@ def _run_fixed_backend_build(backend_dir: str, env: dict[str, str], timeout: int
         "-std=c++17",
         "-O3",
         "-use_fast_math",
+        *_detect_cuda_arch_flags(),
         "-I.",
         f"-I{TASK_DIR}",
         f"-I{env['ICICLE_SRC_DIR']}/include",
@@ -219,8 +298,6 @@ def _run_fixed_backend_build(backend_dir: str, env: dict[str, str], timeout: int
         "-o",
         output_so,
     ]
-    if env.get("CUDA_GENCODE"):
-        cmd[6:6] = shlex.split(env["CUDA_GENCODE"])
 
     proc = subprocess.run(
         cmd,
@@ -258,6 +335,9 @@ def _build_source_backend(task_copy: str, timeout: int) -> tuple[bool, str]:
         return False, err
     if not _has_backend_artifact(backend_dir):
         return False, f"Build completed but produced no {EXPECTED_SO_NAME}"
+    sym_err = _check_so_symbols(_fixed_build_output_path(backend_dir))
+    if sym_err:
+        return False, sym_err
     return True, ""
 
 
@@ -270,15 +350,27 @@ def main() -> int:
     )
     parser.add_argument("--timeout", type=int, default=1200, help="Per-step timeout in seconds")
     parser.add_argument("--keep-tmp", action="store_true", help="Keep the temporary task copy")
+    parser.add_argument(
+        "--allow-prebuilt-so",
+        action="store_true",
+        help="Allow evaluating a prebuilt .so directly (debug mode only)",
+    )
     args = parser.parse_args()
 
     mode, files, err = _collect_inputs(args.solutions)
     if err:
         return _json_fail(err)
+    if mode == "prebuilt_so" and not args.allow_prebuilt_so:
+        return _json_fail(
+            "Prebuilt .so submissions are disabled unless --allow-prebuilt-so is passed",
+            mode=mode,
+        )
+    if mode == "source":
+        ac_err = _scan_static_anti_cheat(files)
+        if ac_err:
+            return _json_fail(ac_err, compiled=False, mode=mode)
 
-    scratch_root = os.path.join(PROJECT_ROOT, ".tmp")
-    os.makedirs(scratch_root, exist_ok=True)
-    tmp_dir = tempfile.mkdtemp(prefix="kh_icicle_zk_eval_", dir=scratch_root)
+    tmp_dir = tempfile.mkdtemp(prefix="kh_icicle_zk_eval_")
     task_copy = os.path.join(tmp_dir, "task")
 
     try:
@@ -296,7 +388,7 @@ def main() -> int:
                 return _json_fail(build_error, mode=mode)
 
         proc = subprocess.run(
-            [sys.executable, "run.py"],
+            [sys.executable, "run.py", "--require-custom"],
             cwd=task_copy,
             capture_output=True,
             text=True,
@@ -311,10 +403,15 @@ def main() -> int:
         custom_passed = _custom_backend_passed(output)
 
         gpu_ref_time_ms = baseline_time_ms
-        ref_time_ms = gpu_ref_time_ms if gpu_ref_time_ms > 0 else cpu_time_ms
-        speedup = (
-            ref_time_ms / solution_time_ms
-            if (custom_passed and ref_time_ms > 0 and solution_time_ms > 0)
+        ref_time_ms = gpu_ref_time_ms if gpu_ref_time_ms > 0 else -1.0
+        speedup_vs_gpu_ref = (
+            gpu_ref_time_ms / solution_time_ms
+            if (custom_passed and gpu_ref_time_ms > 0 and solution_time_ms > 0)
+            else 0.0
+        )
+        speedup_vs_cpu = (
+            cpu_time_ms / solution_time_ms
+            if (custom_passed and cpu_time_ms > 0 and solution_time_ms > 0)
             else 0.0
         )
 
@@ -327,8 +424,9 @@ def main() -> int:
             "gpu_ref_time_ms": gpu_ref_time_ms,
             "baseline_time_ms": baseline_time_ms,
             "cpu_time_ms": cpu_time_ms,
-            "speedup": speedup,
-            "speedup_vs_gpu_ref": speedup,
+            "speedup": speedup_vs_gpu_ref,
+            "speedup_vs_gpu_ref": speedup_vs_gpu_ref,
+            "speedup_vs_cpu": speedup_vs_cpu,
             "staged_files": staged_files,
             "output": output[-4000:],
         }

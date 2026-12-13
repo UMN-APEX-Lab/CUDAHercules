@@ -2,121 +2,262 @@
 """
 Groth16 ZK Prover Benchmark -- CUDA-Hercules Class 4
 
-Runs the full Groth16 proving pipeline (NTT + MSM) on BN254 at multiple
-circuit sizes. Compares against Icicle CPU baseline and CUDA backend.
-
-Pipeline per circuit:
-  Phase 1: 3 IFFT + 3 coset FFT + element-wise ops + 1 coset IFFT → H(x)
-  Phase 2: 5 MSMs (3×G1 + 1×G2 + 1×G1) → proof (π_A, π_B, π_C)
+Compiles candidate `solution.cu` into `libgroth16_solution.so` (implementing
+`groth16_api.h`), checks static/symbol anti-cheat rules, and verifies exact
+BN254 quotient polynomial H(x) + blinded Groth16 proof (pi_A, pi_B, pi_C)
+bit-for-bit against the Icicle cryptographic reference across 2^18..2^22 R1CS
+constraints.
 """
 
+import argparse
 import os
-import sys
 import re
+import shlex
+import shutil
 import subprocess
+import sys
+import tempfile
 
 TASK_DIR = os.path.dirname(os.path.abspath(__file__))
-SRC_DIR = os.path.join(TASK_DIR, 'src')
-BUILD_DIR = os.path.join(SRC_DIR, 'build')
-EXECUTABLE = os.path.join(BUILD_DIR, 'groth16_bench')
+SRC_DIR = os.path.join(TASK_DIR, "src")
+SOLUTION_CU = os.path.join(TASK_DIR, "solution.cu")
 
-ICICLE_SRC = os.path.join(TASK_DIR, '..', '..', '..', 'reference_sources', 'icicle')
-ICICLE_LIB = os.path.join(ICICLE_SRC, 'build')
-CUDA_BACKEND = os.path.join(TASK_DIR, '..', '..', 'class3', 'icicle_zk', 'cuda_backend')
+ICICLE_SRC = os.path.abspath(os.path.join(TASK_DIR, "..", "..", "..", "reference_sources", "icicle"))
+ICICLE_LIB = os.path.join(ICICLE_SRC, "build")
+CUDA_BACKEND = os.path.abspath(os.path.join(TASK_DIR, "..", "..", "class3", "icicle_zk", "cuda_backend"))
+CUDA_DEVICE = os.environ.get("CUDA_VISIBLE_DEVICES", "")
 
-CUDA_DEVICE = os.environ.get('CUDA_VISIBLE_DEVICES', '')
+FORBIDDEN_PATTERNS = [
+    (r"#include\s*[<\"].*icicle/(?:ntt|msm|vec_ops|runtime)", "including Icicle NTT/MSM/runtime headers is forbidden"),
+    (r"\bicicle::(?:ntt|msm|vector_mul|vector_add|vector_sub)\b", "calling Icicle NTT/MSM/vec_ops APIs is forbidden"),
+    (r"\bntt_init_domain\b", "calling Icicle ntt_init_domain is forbidden"),
+    (r"\bicicle_load_backend\b", "loading Icicle backends is forbidden"),
+    (r"\bdlopen\s*\(", "dlopen is forbidden"),
+    (r"\bdlsym\s*\(", "dlsym is forbidden"),
+]
 
-# ── Build ──────────────────────────────────────────────────────────────
+FORBIDDEN_UNDEFINED_SYMBOL_RE = re.compile(
+    r"(?:icicle.*(?:ntt|msm|vector_mul|vector_sub|load_backend|set_device))|(?:bn254_(?:ntt|msm))",
+    re.IGNORECASE,
+)
 
-def build_icicle():
-    if os.path.isfile(os.path.join(ICICLE_LIB, 'libicicle_curve_bn254.so')):
+
+def _detect_cuda_arch_flags() -> list[str]:
+    gencode = os.environ.get("CUDA_GENCODE", "").strip()
+    if gencode:
+        return shlex.split(gencode)
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True,
+            timeout=5,
+        ).strip()
+        first = out.splitlines()[0].strip() if out else ""
+        if re.match(r"^\d+\.\d+$", first):
+            arch = first.replace(".", "")
+            if arch in {"90", "100", "103", "120", "121"}:
+                return [f"-gencode=arch=compute_{arch}a,code=sm_{arch}a"]
+            return [f"-gencode=arch=compute_{arch},code=sm_{arch}"]
+    except Exception:
+        pass
+    return []
+
+
+def _backend_available(path: str) -> bool:
+    if not os.path.isdir(path):
+        return False
+    for _, _, files in os.walk(path):
+        if any(name.endswith(".so") for name in files):
+            return True
+    return False
+
+
+def build_icicle() -> None:
+    if os.path.isfile(os.path.join(ICICLE_LIB, "libicicle_curve_bn254.so")):
         return
     print("Building Icicle...", flush=True)
     os.makedirs(ICICLE_LIB, exist_ok=True)
     subprocess.check_call(
-        ['cmake', '..', '-DCPU_BACKEND=ON', '-DCURVE=bn254', '-DMSM=ON', '-DNTT=ON',
-         '-DCMAKE_BUILD_TYPE=Release', '-DBUILD_TESTS=OFF'],
-        cwd=ICICLE_LIB, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        [
+            "cmake",
+            "..",
+            "-DCPU_BACKEND=ON",
+            "-DCURVE=bn254",
+            "-DMSM=ON",
+            "-DNTT=ON",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBUILD_TESTS=OFF",
+        ],
+        cwd=ICICLE_LIB,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     subprocess.check_call(
-        ['make', f'-j{os.cpu_count()}'],
-        cwd=ICICLE_LIB, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        ["make", f"-j{os.cpu_count()}"],
+        cwd=ICICLE_LIB,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
 
-def build_bench():
-    if os.path.isfile(EXECUTABLE):
-        return
-    print("Building benchmark...", flush=True)
-    os.makedirs(BUILD_DIR, exist_ok=True)
-    subprocess.check_call(['cmake', '..'], cwd=BUILD_DIR,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.check_call(['make', f'-j{os.cpu_count()}'], cwd=BUILD_DIR,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-# ── Run ────────────────────────────────────────────────────────────────
+def build_bench(build_dir: str) -> str:
+    exe = os.path.join(build_dir, "groth16_bench")
+    src_mtime = max(
+        os.path.getmtime(os.path.join(SRC_DIR, "groth16_bench.cpp")),
+        os.path.getmtime(os.path.join(SRC_DIR, "CMakeLists.txt")),
+        os.path.getmtime(os.path.join(TASK_DIR, "groth16_api.h")),
+    )
+    if os.path.isfile(exe) and os.path.getmtime(exe) >= src_mtime:
+        return exe
+    print("Building groth16_bench...", flush=True)
+    os.makedirs(build_dir, exist_ok=True)
+    subprocess.check_call(
+        ["cmake", SRC_DIR],
+        cwd=build_dir,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    subprocess.check_call(
+        ["make", f"-j{os.cpu_count()}"],
+        cwd=build_dir,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    return exe
 
-def run_bench(device, backend_dir=None):
-    cmd = [EXECUTABLE, '--device', device]
-    if backend_dir:
-        cmd += ['--backend', backend_dir]
 
-    env = os.environ.copy()
-    env['LD_LIBRARY_PATH'] = ICICLE_LIB
-    if backend_dir:
-        env['ICICLE_BACKEND_INSTALL_DIR'] = backend_dir
-    if CUDA_DEVICE:
-        env['CUDA_VISIBLE_DEVICES'] = CUDA_DEVICE
+def _write_icicle_cuda_support_headers(support_dir: str) -> None:
+    gpu_utils_dir = os.path.join(support_dir, "gpu-utils")
+    os.makedirs(gpu_utils_dir, exist_ok=True)
+    sharedmem_path = os.path.join(gpu_utils_dir, "sharedmem.h")
+    if not os.path.isfile(sharedmem_path):
+        with open(sharedmem_path, "w") as f:
+            f.write("#pragma once\n\ntemplate <typename T>\nstruct SharedMemory;\n")
+    cuda_math_path = os.path.join(support_dir, "cuda_math.h")
+    if not os.path.isfile(cuda_math_path):
+        with open(cuda_math_path, "w") as f:
+            f.write('#pragma once\n#include "icicle/math/host_math.h"\nnamespace cuda_math = host_math;\n')
 
-    result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600)
-    output = result.stdout + result.stderr
 
-    kernel_time = float(m.group(1)) if (m := re.search(r'Kernel time:\s+([0-9.]+)', output)) else -1
-    passed = 'Passed' in output and result.returncode == 0
+def check_and_build_solution(sol_cu: str, out_so: str, support_dir: str) -> tuple[bool, str]:
+    if not os.path.isfile(sol_cu):
+        return False, f"solution.cu not found: {sol_cu}"
+    with open(sol_cu, "r", errors="ignore") as f:
+        code = f.read()
+    stripped = re.sub(r"//.*?$", "", code, flags=re.MULTILINE)
+    stripped = re.sub(r"/\*.*?\*/", "", stripped, flags=re.DOTALL)
+    for pattern, reason in FORBIDDEN_PATTERNS:
+        if re.search(pattern, stripped, flags=re.IGNORECASE):
+            return False, f"Anti-cheat violation ({reason}): matched '{pattern}'"
+    if "__global__" not in stripped or "<<<" not in stripped:
+        return False, "Anti-cheat violation: solution.cu must define and launch __global__ CUDA kernels"
 
-    return {
-        'kernel_time': kernel_time,
-        'passed': passed,
-        'output': output,
-    }
+    _write_icicle_cuda_support_headers(support_dir)
+    cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+    nvcc = os.path.join(cuda_home, "bin", "nvcc")
+    cmd = [
+        nvcc,
+        "-shared",
+        "-Xcompiler",
+        "-fPIC",
+        "-std=c++17",
+        "-O3",
+        "-use_fast_math",
+        *_detect_cuda_arch_flags(),
+        f"-I{support_dir}",
+        f"-I{TASK_DIR}",
+        f"-I{ICICLE_SRC}/include",
+        f"-I{cuda_home}/include",
+        f"-I{cuda_home}/targets/x86_64-linux/include",
+        sol_cu,
+        f"-L{ICICLE_LIB}",
+        "-licicle_device",
+        "-licicle_field_bn254",
+        "-licicle_curve_bn254",
+        "-lcudart",
+        "-lcuda",
+        "-Xlinker",
+        f"-rpath={ICICLE_LIB}",
+        "-o",
+        out_so,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if proc.returncode != 0:
+        return False, f"nvcc compilation failed:\n{(proc.stderr or proc.stdout)[-4000:]}"
 
-# ── Main ──────────────────────────────────────────────────────────────
+    try:
+        nm_proc = subprocess.run(["nm", "-u", "-C", out_so], capture_output=True, text=True, timeout=15)
+        if nm_proc.returncode == 0:
+            for line in nm_proc.stdout.splitlines():
+                sym = line.strip()
+                if "kh_groth16_" in sym:
+                    continue
+                if FORBIDDEN_UNDEFINED_SYMBOL_RE.search(sym):
+                    return False, f"Anti-cheat violation: solution links forbidden Icicle symbol: {sym}"
+    except FileNotFoundError:
+        pass
+    return True, ""
 
-def main():
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Groth16 Prover Class 4 benchmark")
+    parser.add_argument("--solution", default=SOLUTION_CU, help="Path to candidate solution.cu")
+    parser.add_argument(
+        "--reference-only",
+        action="store_true",
+        help="Run only the Icicle cryptographic reference without evaluating solution.cu",
+    )
+    parser.add_argument("--max-log-n", type=int, default=22, help="Max circuit log2(constraints)")
+    args = parser.parse_args()
+
     build_icicle()
-    build_bench()
 
-    print("\n=== Groth16 Prover Benchmark ===\n", flush=True)
+    work_tmp = tempfile.mkdtemp(prefix="kh_groth16_run_")
+    try:
+        default_build_dir = os.path.join(SRC_DIR, "build")
+        build_dir = os.path.join(work_tmp, "bench_build")
+        try:
+            os.makedirs(default_build_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=default_build_dir):
+                build_dir = default_build_dir
+        except OSError:
+            pass
+        exe = build_bench(build_dir)
 
-    # CPU baseline
-    print("--- CPU Baseline ---", flush=True)
-    cpu = run_bench('CPU')
-    print(cpu['output'])
+        custom_so = None
+        if not args.reference_only:
+            custom_so = os.path.join(work_tmp, "libgroth16_solution.so")
+            ok, err = check_and_build_solution(os.path.abspath(args.solution), custom_so, work_tmp)
+            if not ok:
+                print(err)
+                print("\n=== Summary ===\nFAILED\nKernel time: -1.0000 ms")
+                return 1
 
-    # CUDA (if available)
-    cuda_backend = os.path.realpath(CUDA_BACKEND)
-    cuda = None
-    if os.path.isdir(cuda_backend):
-        print("\n--- CUDA Baseline (Icicle) ---", flush=True)
-        cuda = run_bench('CUDA', backend_dir=cuda_backend)
-        # Filter debug lines
-        for line in cuda['output'].split('\n'):
-            if not line.startswith('[DEBUG]'):
+        use_cuda_ref = _backend_available(CUDA_BACKEND)
+        ref_device = "CUDA" if use_cuda_ref else "CPU"
+        cmd = [exe, "--device", ref_device, "--max-log-n", str(args.max_log_n)]
+        if use_cuda_ref:
+            cmd += ["--backend", CUDA_BACKEND]
+        if custom_so:
+            cmd += ["--custom-so", custom_so]
+
+        env = os.environ.copy()
+        existing_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{ICICLE_LIB}:{existing_ld}" if existing_ld else ICICLE_LIB
+        if use_cuda_ref:
+            env["ICICLE_BACKEND_INSTALL_DIR"] = CUDA_BACKEND
+        if CUDA_DEVICE:
+            env["CUDA_VISIBLE_DEVICES"] = CUDA_DEVICE
+
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600)
+        output = result.stdout + result.stderr
+        for line in output.splitlines():
+            if not line.startswith("[DEBUG]"):
                 print(line)
+        return 0 if (result.returncode == 0 and "Passed" in output) else 1
+    finally:
+        shutil.rmtree(work_tmp, ignore_errors=True)
 
-    # Summary
-    primary = cuda if cuda and cuda['passed'] else cpu
-    print(f"\n=== Summary ===")
-    if primary['passed']:
-        print("Passed")
-    else:
-        print("FAILED")
 
-    print(f"Kernel time: {primary['kernel_time']:.4f} ms")
-
-    if cuda and cuda['passed'] and cpu['passed']:
-        speedup = cpu['kernel_time'] / cuda['kernel_time']
-        print(f"CPU: {cpu['kernel_time']:.2f} ms | CUDA: {cuda['kernel_time']:.2f} ms | Speedup: {speedup:.1f}x")
-
-    if not primary['passed']:
-        sys.exit(1)
-
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    raise SystemExit(main())

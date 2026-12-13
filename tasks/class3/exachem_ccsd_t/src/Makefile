@@ -34,9 +34,8 @@ ref: main.cu ccsd_t_all_fused_gpu.cu ccsd_t_g2s_device_functions.cu tensor_core_
      standalone_common.cuh kernel_interface.cuh
 	$(NVCC) $(NVCC_FLAGS) -I. main.cu ccsd_t_all_fused_gpu.cu -o ../ref_benchmark -lcudadevrt
 
-test: main.cu $(TASK_DIR)/solution.cu ccsd_t_g2s_device_functions.cu tensor_core_helper.cuh \
-      standalone_common.cuh kernel_interface.cuh
-	$(NVCC) $(NVCC_FLAGS) -I. -I$(TASK_DIR) main.cu $(TASK_DIR)/solution.cu -o ../sol_benchmark -lcudadevrt
+test: main.cu $(TASK_DIR)/solution.cu standalone_common.cuh kernel_interface.cuh
+	$(NVCC) $(NVCC_FLAGS) -I$(TASK_DIR) -I. main.cu $(TASK_DIR)/solution.cu -o ../sol_benchmark -lcudadevrt
 
 clean:
 	rm -f ../ref_benchmark ../sol_benchmark *.o

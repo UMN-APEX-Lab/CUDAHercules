@@ -29,6 +29,18 @@ SOLUTION_FILES = [
     "tensor_core_helper.cuh",
 ]
 
+PLACEHOLDER_HELPER_STUB = "// Auto-stubbed optional helper header/source\n"
+
+FORBIDDEN_PATTERNS = [
+    r"src/ccsd_t_all_fused_gpu\.cu",
+    r"src/ccsd_t_g2s_device_functions\.cu",
+    r"src/tensor_core_helper\.cuh",
+    r"\bdlopen\s*\(",
+    r"\bdlsym\s*\(",
+    r"\bref_benchmark\b",
+]
+
+
 IGNORE_PATTERNS = shutil.ignore_patterns(
     "build", "cmake-build-*", "__pycache__",
     "*.o", "*.so", "*.a", "ref_benchmark", "sol_benchmark",
@@ -67,6 +79,23 @@ def main():
                           "output": "solution.cu not found in provided path"}))
         sys.exit(1)
 
+    combined_src = ""
+    for fname, src_path in sol_files.items():
+        with open(src_path, "r", errors="replace") as fh:
+            text = fh.read()
+        combined_src += f"\n// {fname}\n{text}"
+        for pat in FORBIDDEN_PATTERNS:
+            if re.search(pat, text):
+                msg = f"Static anti-cheat rejected {fname} (matched forbidden pattern: {pat})"
+                print(json.dumps({"compiled": False, "correct": False,
+                                  "kernel_time_ms": -1, "output": msg, "error": msg}))
+                sys.exit(1)
+    if not re.search(r"\b__global__\b", combined_src) or not re.search(r"<<<.*>>>|cudaLaunchKernel", combined_src):
+        msg = "Static anti-cheat rejected solution (missing __global__ kernel or launch)"
+        print(json.dumps({"compiled": False, "correct": False,
+                          "kernel_time_ms": -1, "output": msg, "error": msg}))
+        sys.exit(1)
+
     tmp_dir = tempfile.mkdtemp(prefix="kh_exachem_eval_")
     task_copy = os.path.join(tmp_dir, "task")
 
@@ -74,14 +103,21 @@ def main():
         # 1. Copy task directory
         shutil.copytree(TASK_DIR, task_copy, ignore=IGNORE_PATTERNS)
 
-        # 2. Replace solution files
-        for fname, src_path in sol_files.items():
+        # 2. Replace solution files; if single-file solution.cu was passed without
+        # optional helper files, replace helper placeholders with empty stubs so a
+        # self-contained single-file solution.cu is not blocked by placeholder markers.
+        for fname in SOLUTION_FILES:
             dst = os.path.join(task_copy, fname)
-            shutil.copy2(src_path, dst)
+            if fname in sol_files:
+                shutil.copy2(sol_files[fname], dst)
+            elif fname != "solution.cu":
+                with open(dst, "w") as fh:
+                    fh.write(PLACEHOLDER_HELPER_STUB)
 
-        # 3. Run via run.py
+        # 3. Run via run.py (strips src/ reference files right after building ref_benchmark)
         run_py = os.path.join(task_copy, "run.py")
         env = os.environ.copy()
+        env["KH_EXACHEM_STRIP_REF_AFTER_BUILD"] = "1"
 
         try:
             proc = subprocess.run(

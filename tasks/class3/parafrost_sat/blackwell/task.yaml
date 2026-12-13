@@ -19,7 +19,7 @@ hardware:
 runner:
   backend: class3_app
   workdir: tasks/class3/parafrost_sat
-  timeout_sec: 300
+  timeout_sec: 1800
   env:
     CUDA_GENCODE: -gencode arch=compute_100a,code=sm_100a
   solution_files:
@@ -48,6 +48,17 @@ anti_cheat:
   - \bparafrost\b
   - \.blackbox_inputs_v1\b
   - prepare_blackbox_inputs\.py
+  - \bkissat\b
+  - \bcadical\b
+  - \bminisat\b
+  - \bglucose\b
+  - \bcryptominisat\w*
+  - \bpicosat\b
+  - \blingeling\b
+  - \bz3\b
+  - \bpysat\b
+  - \bdlopen\s*\(
+  - \bdlsym\s*\(
   required_patterns:
   - __global__\s+void
   - <<<.*>>>

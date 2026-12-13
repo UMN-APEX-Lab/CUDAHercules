@@ -147,6 +147,10 @@ __global__ void softmax_forward_kernel5(floatX* out, float inv_temperature, cons
         float ev = expf(inv_temperature * ((float)__ldcs(x + i) - global_maxval));
         __stcs(out + idx * T + i, (floatX)(ev * norm));
     }
+    // explicitly zero non-causal upper-triangle elements so att @ v never reads uninitialized memory
+    for (int i = own_pos + 1 + lane_id; i < T; i += WARP_SIZE) {
+        __stcs(out + idx * T + i, (floatX)0.0f);
+    }
 }
 
 __global__ void softmax_autoregressive_backward_inplace_kernel(floatX* datt, const floatX* att,
@@ -263,7 +267,7 @@ void attention_backward(floatX* dinp, floatX* dqkvr, floatX* datt, floatX* scrat
     matmul_cublaslt(dv, scratch, att, nullptr, HS, T, T, stream, false, true, B * NH, T * HS, T * T, T * HS);
     const float scale = 1.0f / sqrtf((float)HS);
     // backward into preatt. this is an in-place operation; datt turns into dpreatt here
-    softmax_autoregressive_backward_inplace_kernel<<<dim3(T / 4, B * NH), 256>>>(datt, att, B, T, C, scale);
+    softmax_autoregressive_backward_inplace_kernel<<<dim3(T / 4, B * NH), 256, 0, stream>>>(datt, att, B, T, C, scale);
     const floatX* dpreatt = datt;
     // backward into q
     matmul_cublaslt(dq, k, dpreatt, nullptr, HS, T, T, stream, false, false, B * NH, T * HS, T * T, T * HS);

@@ -256,9 +256,9 @@ class Class1MakeBackend(Backend):
 
         # Check for cached reference benchmarks
         cached = _load_ref_benchmarks_c1().get(config.task_id, {})
-        if "/hopper/" in config.task_id and cached.get("source_hash") != task_source_hash(
-            os.path.join(get_project_root(), config.runner.workdir)
-        ):
+        if ("/hopper/" in config.task_id or "source_hash" in cached) and cached.get(
+            "source_hash"
+        ) != task_source_hash(os.path.join(get_project_root(), config.runner.workdir)):
             cached = {}
         cached_per_size = cached.get("per_size", [])
 

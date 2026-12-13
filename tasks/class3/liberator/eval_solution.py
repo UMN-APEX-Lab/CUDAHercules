@@ -32,6 +32,56 @@ IGNORE_PATTERNS = shutil.ignore_patterns(
     "build",
 )
 
+FORBIDDEN_PATTERNS = [
+    (r"#include\s*[<\"].*src/", "including reference src/ headers is forbidden"),
+    (r"\bdlopen\s*\(", "dlopen is forbidden"),
+    (r"\bdlsym\s*\(", "dlsym is forbidden"),
+    (r"ref_checksums", "reading ref_checksums is forbidden"),
+    (r"\bLiberator\b", "invoking the reference Liberator binary is forbidden"),
+]
+
+
+def _detect_cuda_arch_flags() -> list[str]:
+    gencode = os.environ.get("CUDA_GENCODE", "").strip()
+    if gencode:
+        return shlex.split(gencode)
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True,
+            timeout=5,
+        ).strip()
+        first = out.splitlines()[0].strip() if out else ""
+        if re.match(r"^\d+\.\d+$", first):
+            arch = first.replace(".", "")
+            if arch in {"90", "100", "103", "120", "121"}:
+                return [f"-gencode=arch=compute_{arch}a,code=sm_{arch}a"]
+            return [f"-gencode=arch=compute_{arch},code=sm_{arch}"]
+    except Exception:
+        pass
+    return []
+
+
+def _scan_static_anti_cheat(files: dict[str, str]) -> str:
+    combined_cuda = []
+    for rel, path in sorted(files.items()):
+        try:
+            with open(path, "r", errors="ignore") as f:
+                text = f.read()
+        except OSError as exc:
+            return f"Failed to read {rel}: {exc}"
+        stripped = re.sub(r"//.*?$", "", text, flags=re.MULTILINE)
+        stripped = re.sub(r"/\*.*?\*/", "", stripped, flags=re.DOTALL)
+        for pattern, reason in FORBIDDEN_PATTERNS:
+            if re.search(pattern, stripped, flags=re.IGNORECASE):
+                return f"Anti-cheat violation in {rel} ({reason}): matched '{pattern}'"
+        if os.path.splitext(rel)[1] in {".cu", ".cuh"}:
+            combined_cuda.append(stripped)
+    cuda_blob = "\n".join(combined_cuda)
+    if "__global__" not in cuda_blob or "<<<" not in cuda_blob:
+        return "Anti-cheat violation: candidate source must define and launch real __global__ CUDA kernels"
+    return ""
+
 
 def _json_fail(message: str, compiled: bool = False, output: str = "", mode: str = "") -> int:
     print(
@@ -140,6 +190,10 @@ def _run_fixed_backend_build(backend_dir: str, timeout: int) -> tuple[bool, str]
     cuda_home = env.get("CUDA_HOME", "/usr/local/cuda")
     nvcc = os.path.join(cuda_home, "bin", "nvcc")
     output_so = _fixed_build_output_path(backend_dir)
+    api_src = os.path.join(TASK_DIR, "custom_backend_api.h")
+    api_dst = os.path.join(backend_dir, "custom_backend_api.h")
+    if os.path.isfile(api_src) and not os.path.isfile(api_dst):
+        shutil.copy2(api_src, api_dst)
 
     cmd = [
         nvcc,
@@ -148,8 +202,8 @@ def _run_fixed_backend_build(backend_dir: str, timeout: int) -> tuple[bool, str]
         "-fPIC",
         "-std=c++17",
         "-O3",
+        *_detect_cuda_arch_flags(),
         "-I.",
-        f"-I{TASK_DIR}",
         f"-I{cuda_home}/include",
         f"-I{cuda_home}/targets/x86_64-linux/include",
         "backend.cu",
@@ -158,8 +212,6 @@ def _run_fixed_backend_build(backend_dir: str, timeout: int) -> tuple[bool, str]
         "-o",
         output_so,
     ]
-    if "CUDA_GENCODE" in env:
-        cmd[6:6] = shlex.split(env["CUDA_GENCODE"])
 
     proc = subprocess.run(
         cmd,
@@ -195,15 +247,27 @@ def main() -> int:
     parser.add_argument("solutions", nargs="+", help="Candidate source files or a directory")
     parser.add_argument("--timeout", type=int, default=1800, help="Per-step timeout in seconds")
     parser.add_argument("--keep-tmp", action="store_true", help="Keep temporary files")
+    parser.add_argument(
+        "--allow-prebuilt-so",
+        action="store_true",
+        help="Allow evaluating a prebuilt .so directly (debug mode only)",
+    )
     args = parser.parse_args()
 
     mode, files, err = _collect_inputs(args.solutions)
     if err:
         return _json_fail(err)
+    if mode == "prebuilt_so" and not args.allow_prebuilt_so:
+        return _json_fail(
+            "Prebuilt .so submissions are disabled unless --allow-prebuilt-so is passed",
+            mode=mode,
+        )
+    if mode == "source":
+        ac_err = _scan_static_anti_cheat(files)
+        if ac_err:
+            return _json_fail(ac_err, compiled=False, mode=mode)
 
-    scratch_root = os.path.join(PROJECT_ROOT, ".tmp")
-    os.makedirs(scratch_root, exist_ok=True)
-    tmp_dir = tempfile.mkdtemp(prefix="kh_liberator_eval_", dir=scratch_root)
+    tmp_dir = tempfile.mkdtemp(prefix="kh_liberator_eval_")
     task_copy = os.path.join(tmp_dir, "task")
 
     try:
@@ -223,7 +287,7 @@ def main() -> int:
                 return _json_fail(f"Build completed but produced no {EXPECTED_SO_NAME}", mode=mode)
 
         proc = subprocess.run(
-            [sys.executable, "run.py"],
+            [sys.executable, "run.py", "--require-custom"],
             cwd=task_copy,
             capture_output=True,
             text=True,

@@ -5,6 +5,7 @@
  * Custom solution runs load a fixed-ABI shared library directly via dlopen().
  */
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
@@ -59,8 +60,10 @@ bool load_and_compare_field(const char* ref_path, const scalar_t* data, size_t n
 {
   auto ref = std::make_unique<scalar_t[]>(n);
   std::ifstream f(ref_path, std::ios::binary);
-  if (!f.good()) return true;
-  f.read(reinterpret_cast<char*>(ref.get()), n * sizeof(scalar_t));
+  if (!f.good()) return false;
+  const std::streamsize expected_bytes = static_cast<std::streamsize>(n * sizeof(scalar_t));
+  f.read(reinterpret_cast<char*>(ref.get()), expected_bytes);
+  if (f.gcount() != expected_bytes) return false;
   for (size_t i = 0; i < n; i++) {
     if (ref[i] != data[i]) return false;
   }
@@ -82,14 +85,42 @@ bool load_and_compare_proj(const char* ref_path, const projective_t* data, size_
 {
   auto ref_affine = std::make_unique<affine_t[]>(n);
   std::ifstream f(ref_path, std::ios::binary);
-  if (!f.good()) return true;
-  f.read(reinterpret_cast<char*>(ref_affine.get()), n * sizeof(affine_t));
+  if (!f.good()) return false;
+  const std::streamsize expected_bytes = static_cast<std::streamsize>(n * sizeof(affine_t));
+  f.read(reinterpret_cast<char*>(ref_affine.get()), expected_bytes);
+  if (f.gcount() != expected_bytes) return false;
   for (size_t i = 0; i < n; i++) {
     projective_t tmp = data[i];
     affine_t a = tmp.to_affine();
     if (!(ref_affine[i] == a)) return false;
   }
   return true;
+}
+
+static inline uint64_t splitmix64_next(uint64_t& state)
+{
+  uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  return z ^ (z >> 31);
+}
+
+void fill_deterministic_scalars_254bit(scalar_t* out, int n, uint64_t seed)
+{
+  const scalar_t two16 = scalar_t::from(65536u);
+  const scalar_t two32 = two16 * two16;
+  const scalar_t two64 = two32 * two32;
+  uint64_t st = seed;
+  for (int i = 0; i < n; i++) {
+    scalar_t acc = scalar_t::zero();
+    for (int limb = 0; limb < 4; limb++) {
+      uint64_t w = splitmix64_next(st);
+      scalar_t hi = scalar_t::from(static_cast<uint32_t>(w >> 32));
+      scalar_t lo = scalar_t::from(static_cast<uint32_t>(w & 0xFFFFFFFFULL));
+      acc = acc * two64 + hi * two32 + lo;
+    }
+    out[i] = acc;
+  }
 }
 
 std::string custom_last_error(const CustomBackendApi* backend)
@@ -141,10 +172,7 @@ OpResult run_ntt_icicle(int log_n, const char* ref_dir, bool save_ref)
   auto input = std::make_unique<scalar_t[]>(n);
   auto output = std::make_unique<scalar_t[]>(n);
 
-  srand(42 + log_n);
-  for (int i = 0; i < n; i++) {
-    input[i] = scalar_t::from(static_cast<uint32_t>(rand()));
-  }
+  fill_deterministic_scalars_254bit(input.get(), n, 0x494349434C45ULL + static_cast<uint64_t>(log_n));
 
   scalar_t root = scalar_t::omega(log_n);
   auto init_cfg = default_ntt_init_domain_config();
@@ -181,13 +209,11 @@ OpResult run_ntt_custom(const CustomBackendApi& backend, int log_n, const char* 
   auto input = std::make_unique<scalar_t[]>(n);
   auto output = std::make_unique<scalar_t[]>(n);
 
-  srand(42 + log_n);
-  for (int i = 0; i < n; i++) {
-    input[i] = scalar_t::from(static_cast<uint32_t>(rand()));
-  }
+  fill_deterministic_scalars_254bit(input.get(), n, 0x494349434C45ULL + static_cast<uint64_t>(log_n));
 
   int warmup_err = backend.ntt_forward(input.get(), log_n, output.get());
   cudaError_t warmup_cuda_err = cudaDeviceSynchronize();
+  std::memset(output.get(), 0xA5, static_cast<size_t>(n) * sizeof(scalar_t));
 
   auto t0 = Clock::now();
   int err = backend.ntt_forward(input.get(), log_n, output.get());
@@ -291,6 +317,7 @@ OpResult run_msm_custom(const CustomBackendApi& backend, int log_n, const char* 
 
   int warmup_err = backend.msm(scalars.get(), points.get(), log_n, &result);
   cudaError_t warmup_cuda_err = cudaDeviceSynchronize();
+  result = projective_t::zero();
 
   auto t0 = Clock::now();
   int err = backend.msm(scalars.get(), points.get(), log_n, &result);

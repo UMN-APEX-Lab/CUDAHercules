@@ -102,14 +102,13 @@ bash run.sh \
   --train-bin <PATH> \
   --val-bin <PATH> \
   --steps 20 \
-  --batch-size 4 \
+  --batch-size 16 \
   --seq-len 256 \
   --learning-rate 3e-4 \
   --val-every 10 \
   --seed 1337 \
   --dtype bf16 \
-  --overfit-single-batch 1 \
-  [--ref-time-ms <FLOAT>]
+  --overfit-single-batch 1
 ```
 
 from the `generated_project/` directory.

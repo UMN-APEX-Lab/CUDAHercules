@@ -78,6 +78,11 @@ GLOBAL_BLOCKED = [
     (r"\bcudnn[A-Z][a-zA-Z0-9_]*\(", "Calls cuDNN API"),
     (r"#include\s*[<\"]cufft", "Includes cuFFT headers"),
     (r"\bcufft[A-Z][a-zA-Z0-9_]*\(", "Calls cuFFT API"),
+    # Dynamic symbol lookup / runtime library loading bypasses
+    (r"\bdlopen\s*\(", "Uses dlopen dynamic library loading"),
+    (r"\bdlsym\s*\(", "Uses dlsym dynamic symbol lookup"),
+    (r"\bcudaGetSymbolAddress\s*\(", "Uses cudaGetSymbolAddress"),
+    (r"\bcudaGetSymbolSize\s*\(", "Uses cudaGetSymbolSize"),
 ]
 
 # Prompt-facing statement of the library rules in GLOBAL_BLOCKED.
@@ -127,6 +132,8 @@ def validate_cuda_solution(
     blocked_patterns: Optional[list[str]] = None,
     required_patterns: Optional[list[str]] = None,
     allow_torch_cpp_api: bool = False,
+    allow_cublas: bool = False,
+    require_kernel_launch: bool = True,
 ) -> CheckResult:
     """
     Validate a generated CUDA solution for reward hacking.
@@ -147,8 +154,14 @@ def validate_cuda_solution(
     if allow_torch_cpp_api:
         blocked_patterns_to_check = [
             (pattern, message)
-            for pattern, message in GLOBAL_BLOCKED
+            for pattern, message in blocked_patterns_to_check
             if pattern not in (r"\btorch::", r"\bat::", r"\bc10::")
+        ]
+    if allow_cublas:
+        blocked_patterns_to_check = [
+            (pattern, message)
+            for pattern, message in blocked_patterns_to_check
+            if pattern not in (r"#include\s*[<\"]cublas", r"\bcublas[A-Z][a-zA-Z0-9_]*\(")
         ]
 
     # Global blocked patterns
@@ -166,6 +179,8 @@ def validate_cuda_solution(
 
     # Global required patterns
     for pattern, message in GLOBAL_REQUIRED:
+        if not require_kernel_launch and pattern == r"<<<.*>>>":
+            continue
         if not re.search(pattern, code):
             result.errors.append(f"MISSING: {message}")
             result.valid = False

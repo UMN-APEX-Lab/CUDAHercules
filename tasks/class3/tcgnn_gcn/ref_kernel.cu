@@ -35,86 +35,133 @@ __global__ void spmm_forward_cuda_kernel(
     const unsigned warpSize = blockDim.x;
     const unsigned threadPerBlock = blockDim.x * blockDim.y;
 
-    const unsigned dimTileNum = embedding_dim / BLK_H;
+    const unsigned dimTileNum = (embedding_dim + BLK_H - 1) / BLK_H;
     const unsigned nIdx_start = bid * BLK_H;
+    if (nIdx_start >= (unsigned)numNodes) {
+        return;
+    }
     const unsigned nIdx_end = min((bid + 1) * BLK_H, (unsigned)numNodes);
 
     const unsigned eIdx_start = nodePointer[nIdx_start];
     const unsigned eIdx_end = nodePointer[nIdx_end];
     const unsigned num_TC_blocks = blockPartition[bid];
-    const unsigned dense_bound = numNodes * embedding_dim;
+    const unsigned dense_bound = (unsigned)numNodes * (unsigned)embedding_dim;
 
     __shared__ float sparse_A[BLK_H * BLK_W];
     __shared__ int sparse_AToX_index[BLK_W];
     extern __shared__ float dense_X[];
 
-    wmma::fragment<wmma::matrix_a, BLK_H, BLK_H, BLK_W, wmma::precision::tf32, wmma::row_major> a_frag;
-    wmma::fragment<wmma::matrix_b, BLK_H, BLK_H, BLK_W, wmma::precision::tf32, wmma::col_major> b_frag;
-    wmma::fragment<wmma::accumulator, BLK_H, BLK_H, BLK_W, float> acc_frag;
-    wmma::fill_fragment(acc_frag, 0.0f);
+    constexpr unsigned MAX_TILES_PER_WARP = 4;
+    const unsigned tiles_per_pass = blockDim.y * MAX_TILES_PER_WARP;
 
-    for (unsigned i = 0; i < num_TC_blocks; i++) {
+    for (unsigned pass_base = 0; pass_base < dimTileNum; pass_base += tiles_per_pass) {
+        const unsigned pass_tiles = min(tiles_per_pass, dimTileNum - pass_base);
 
-        if (tid < BLK_W) {
-            sparse_AToX_index[tid] = numNodes + 1;
-        }
-        __syncthreads();
-
+        wmma::fragment<wmma::matrix_a, BLK_H, BLK_H, BLK_W, wmma::precision::tf32, wmma::row_major> a_frag;
+        wmma::fragment<wmma::matrix_b, BLK_H, BLK_H, BLK_W, wmma::precision::tf32, wmma::col_major> b_frag;
+        wmma::fragment<wmma::accumulator, BLK_H, BLK_H, BLK_W, float> acc_frag[MAX_TILES_PER_WARP];
         #pragma unroll
-        for (unsigned idx = tid; idx < BLK_W * BLK_H; idx += threadPerBlock) {
-            sparse_A[idx] = 0;
+        for (unsigned p = 0; p < MAX_TILES_PER_WARP; p++) {
+            wmma::fill_fragment(acc_frag[p], 0.0f);
         }
 
-        #pragma unroll
-        for (unsigned idx = tid; idx < dimTileNum * BLK_W * BLK_H; idx += threadPerBlock) {
-            dense_X[idx] = 0;
-        }
-
-        #pragma unroll
-        for (unsigned eIdx = eIdx_start + tid; eIdx < eIdx_end; eIdx += threadPerBlock) {
-            unsigned col = edgeToColumn[eIdx];
-            if (i * BLK_W <= col && col < (i + 1) * BLK_W) {
-                unsigned row_local = edgeToRow[eIdx] % BLK_H;
-                unsigned col_local = col % BLK_W;
-                sparse_A[row_local * BLK_W + col_local] = 1;
-                sparse_AToX_index[col_local] = edgeList[eIdx];
+        for (unsigned i = 0; i < num_TC_blocks; i++) {
+            if (tid < BLK_W) {
+                sparse_AToX_index[tid] = numNodes + 1;
             }
-        }
-        __syncthreads();
-
-        if (wid < dimTileNum)
             #pragma unroll
-            for (unsigned idx = laneid; idx < BLK_W * BLK_H; idx += warpSize) {
-                unsigned dense_rowIdx = sparse_AToX_index[idx % BLK_W];
-                unsigned dense_dimIdx = idx / BLK_W;
-                unsigned source_idx = dense_rowIdx * embedding_dim + wid * BLK_H + dense_dimIdx;
-                unsigned target_idx = wid * BLK_W * BLK_H + idx;
-                if (source_idx >= dense_bound)
-                    dense_X[target_idx] = 0;
-                else
-                    dense_X[target_idx] = input[source_idx];
+            for (unsigned idx = tid; idx < BLK_W * BLK_H; idx += threadPerBlock) {
+                sparse_A[idx] = 0.0f;
             }
-        __syncthreads();
+            for (unsigned idx = tid; idx < pass_tiles * BLK_W * BLK_H; idx += threadPerBlock) {
+                dense_X[idx] = 0.0f;
+            }
+            __syncthreads();
 
-        if (wid < dimTileNum) {
+            #pragma unroll
+            for (unsigned eIdx = eIdx_start + tid; eIdx < eIdx_end; eIdx += threadPerBlock) {
+                unsigned col = edgeToColumn[eIdx];
+                if (i * BLK_W <= col && col < (i + 1) * BLK_W) {
+                    unsigned row_local = edgeToRow[eIdx] % BLK_H;
+                    unsigned col_local = col % BLK_W;
+                    sparse_A[row_local * BLK_W + col_local] = 1.0f;
+                    sparse_AToX_index[col_local] = edgeList[eIdx];
+                }
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (unsigned p = 0; p < MAX_TILES_PER_WARP; p++) {
+                unsigned local_tile = wid + p * blockDim.y;
+                unsigned tile = pass_base + local_tile;
+                if (local_tile < pass_tiles) {
+                    #pragma unroll
+                    for (unsigned idx = laneid; idx < BLK_W * BLK_H; idx += warpSize) {
+                        unsigned dense_rowIdx = sparse_AToX_index[idx % BLK_W];
+                        unsigned dense_dimIdx = idx / BLK_W;
+                        unsigned col_dim = tile * BLK_H + dense_dimIdx;
+                        unsigned target_idx = local_tile * BLK_W * BLK_H + idx;
+                        if (dense_rowIdx >= (unsigned)numNodes || col_dim >= (unsigned)embedding_dim) {
+                            dense_X[target_idx] = 0.0f;
+                        } else {
+                            unsigned source_idx = dense_rowIdx * (unsigned)embedding_dim + col_dim;
+                            dense_X[target_idx] = (source_idx < dense_bound) ? input[source_idx] : 0.0f;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
             wmma::load_matrix_sync(a_frag, sparse_A, BLK_W);
-            wmma::load_matrix_sync(b_frag, dense_X + wid * BLK_W * BLK_H, BLK_W);
-
             #pragma unroll
             for (unsigned t = 0; t < a_frag.num_elements; t++) {
                 a_frag.x[t] = wmma::__float_to_tf32(a_frag.x[t]);
             }
+
             #pragma unroll
-            for (unsigned t = 0; t < b_frag.num_elements; t++) {
-                b_frag.x[t] = wmma::__float_to_tf32(b_frag.x[t]);
+            for (unsigned p = 0; p < MAX_TILES_PER_WARP; p++) {
+                unsigned local_tile = wid + p * blockDim.y;
+                if (local_tile < pass_tiles) {
+                    wmma::load_matrix_sync(b_frag, dense_X + local_tile * BLK_W * BLK_H, BLK_W);
+                    #pragma unroll
+                    for (unsigned t = 0; t < b_frag.num_elements; t++) {
+                        b_frag.x[t] = wmma::__float_to_tf32(b_frag.x[t]);
+                    }
+                    wmma::mma_sync(acc_frag[p], a_frag, b_frag, acc_frag[p]);
+                }
             }
-            wmma::mma_sync(acc_frag, a_frag, b_frag, acc_frag);
+            __syncthreads();
+        }
+
+        const bool full_rows = (nIdx_start + BLK_H <= (unsigned)numNodes);
+        #pragma unroll
+        for (unsigned p = 0; p < MAX_TILES_PER_WARP; p++) {
+            unsigned local_tile = wid + p * blockDim.y;
+            unsigned tile = pass_base + local_tile;
+            const bool active = (local_tile < pass_tiles);
+            const bool full_cols = active && ((tile + 1) * BLK_H <= (unsigned)embedding_dim);
+            if (active && full_rows && full_cols) {
+                wmma::store_matrix_sync(
+                    output + nIdx_start * embedding_dim + tile * BLK_H,
+                    acc_frag[p], embedding_dim, wmma::mem_row_major);
+            } else if (active) {
+                float* warp_stage = dense_X + wid * BLK_H * BLK_H;
+                wmma::store_matrix_sync(warp_stage, acc_frag[p], BLK_H, wmma::mem_row_major);
+                __syncwarp();
+                const unsigned valid_rows = nIdx_end - nIdx_start;
+                const unsigned valid_cols = min((unsigned)BLK_H, (unsigned)embedding_dim - tile * BLK_H);
+                for (unsigned idx = laneid; idx < BLK_H * BLK_H; idx += warpSize) {
+                    unsigned r = idx / BLK_H;
+                    unsigned c = idx % BLK_H;
+                    if (r < valid_rows && c < valid_cols) {
+                        output[(nIdx_start + r) * embedding_dim + tile * BLK_H + c] = warp_stage[idx];
+                    }
+                }
+                __syncwarp();
+            }
+            __syncthreads();
         }
     }
-
-    if (wid < dimTileNum)
-        wmma::store_matrix_sync(output + bid * BLK_H * embedding_dim + wid * BLK_H,
-                                acc_frag, embedding_dim, wmma::mem_row_major);
 }
 
 std::vector<torch::Tensor> spmm_forward_cuda(
@@ -136,7 +183,9 @@ std::vector<torch::Tensor> spmm_forward_cuda(
     dim3 block(32, WARPperBlock, 1);
 
     const int dimTileNum = (embedding_dim + BLK_H - 1) / BLK_H;
-    const int dynamic_shared_size = dimTileNum * BLK_W * BLK_H * sizeof(float);
+    const int passTiles = min(dimTileNum, WARPperBlock * 4);
+    const int stageFloats = max(passTiles * BLK_W * BLK_H, WARPperBlock * BLK_H * BLK_H);
+    const int dynamic_shared_size = stageFloats * sizeof(float);
 
     spmm_forward_cuda_kernel<<<grid, block, dynamic_shared_size>>>(
         nodePointer.data_ptr<int>(),

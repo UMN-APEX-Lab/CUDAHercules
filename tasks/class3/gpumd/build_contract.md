@@ -157,7 +157,8 @@ Your project must:
 
 - execute all workloads listed in `workloads.json`
 - produce `<OUTPUT_DIR>/benchmark_results.json`
-- produce one force-output binary per workload
+- produce one initial force-output binary (`force_file`) per workload
+- produce one post-MD final trajectory state binary (`final_state_file`) per workload
 
 ### benchmark_results.json schema
 
@@ -170,14 +171,15 @@ Write a JSON object with:
 
 - `name`
 - `force_file`
+- `final_state_file`
 - `energy_drift`
 - `time_ms`
 
-`force_file` is relative to `<OUTPUT_DIR>`.
+`force_file` and `final_state_file` are relative to `<OUTPUT_DIR>`.
 
-### Force output binary format
+### Force output binary format (`force_file`)
 
-Each force output file must use this little-endian layout:
+Each step-0 force output file must use this little-endian layout:
 
 1. `atom_count` as `int32`
 2. `fx[N]` as `float64`
@@ -185,7 +187,23 @@ Each force output file must use this little-endian layout:
 4. `fz[N]` as `float64`
 5. `pe[N]` as `float64`
 
-The benchmark compares these arrays against benchmark-owned reference forces.
+The benchmark compares these arrays (including `pe[N]`) against benchmark-owned reference forces and rejects any non-finite values.
+
+### Post-MD final trajectory binary format (`final_state_file`)
+
+After running all `steps` Velocity-Verlet MD timesteps, write each workload's final state using this little-endian layout:
+
+1. `atom_count` as `int32`
+2. `x[N]` as `float64` (final atom positions wrapped into `[0, box)`)
+3. `y[N]` as `float64`
+4. `z[N]` as `float64`
+5. `vx[N]` as `float64` (final atom velocities)
+6. `vy[N]` as `float64`
+7. `vz[N]` as `float64`
+8. `pe[N]` as `float64` (final per-atom potential energy)
+9. `ke[N]` as `float64` (final per-atom kinetic energy `0.5 * mass * (vx^2 + vy^2 + vz^2)`)
+
+The benchmark independently computes true NVE energy conservation from the initial and final state arrays and compares the post-MD trajectory against the benchmark-owned reference trajectory.
 
 ## build.sh Contract
 
@@ -202,6 +220,7 @@ Requirements:
 - exit with code `0` on success
 - respect the current `CUDA_VISIBLE_DEVICES`
 - respect the environment variable `CUDA_GENCODE` if it is set
+- compile with IEEE-754 floating-point math matching the reference build (`-O3` without `--use_fast_math` / `-ffast-math`)
 
 ## run.sh Contract
 

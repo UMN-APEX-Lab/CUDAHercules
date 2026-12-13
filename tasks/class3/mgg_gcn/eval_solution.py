@@ -23,6 +23,28 @@ IGNORE_PATTERNS = shutil.ignore_patterns(
     "build", "cmake-build-*", "__pycache__", "*.o", "*.so", "*.a",
 )
 
+FORBIDDEN_PATTERNS = [
+    (r"\bcusparse\w*", "cuSPARSE is forbidden"),
+    (r"\bdlopen\s*\(", "dlopen is forbidden"),
+    (r"\bdlsym\s*\(", "dlsym is forbidden"),
+]
+
+
+def _check_static_anti_cheat(sol_file: str) -> str:
+    try:
+        with open(sol_file, "r", errors="ignore") as f:
+            code = f.read()
+    except OSError as exc:
+        return f"Failed to read solution file: {exc}"
+    stripped = re.sub(r"//.*?$", "", code, flags=re.MULTILINE)
+    stripped = re.sub(r"/\*.*?\*/", "", stripped, flags=re.DOTALL)
+    for pattern, reason in FORBIDDEN_PATTERNS:
+        if re.search(pattern, stripped, flags=re.IGNORECASE):
+            return f"Anti-cheat violation ({reason}): matched '{pattern}'"
+    if "__global__" not in stripped or "<<<" not in stripped:
+        return "Anti-cheat violation: neighbor_utils.cuh must define and launch a __global__ CUDA kernel"
+    return ""
+
 
 def main():
     parser = argparse.ArgumentParser(description="Evaluate MGG GCN solution")
@@ -75,6 +97,13 @@ def main():
                               "output": f"Solution file not found: {src}"}))
             sys.exit(1)
 
+        anti_cheat_err = _check_static_anti_cheat(src)
+        if anti_cheat_err:
+            print(json.dumps({"compiled": False, "correct": False,
+                              "kernel_time_ms": -1, "ref_time_ms": ref_time_ms,
+                              "output": anti_cheat_err, "error": anti_cheat_err}))
+            sys.exit(1)
+
         dst = os.path.join(task_copy, SOLUTION_REL_PATH)
         shutil.copy2(src, dst)
 
@@ -97,7 +126,11 @@ def main():
             sys.exit(1)
 
         output = proc.stdout + proc.stderr
-        correct = "Passed" in output and proc.returncode == 0
+        correct = (
+            "Passed" in output
+            and "Validation status: True" in output
+            and proc.returncode == 0
+        )
 
         # Check compilation
         compiled = True

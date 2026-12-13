@@ -320,6 +320,7 @@ def compile_cuda_module(
     extra_cflags: Optional[list[str]] = None,
     extra_ldflags: Optional[list[str]] = None,
     interpose_cached_allocators: bool = False,
+    use_fast_math: bool = True,
     build_dir: Optional[str] = None,
     verbose: bool = False,
 ):
@@ -345,6 +346,14 @@ def compile_cuda_module(
 
     # Generate wrapper cpp
     wrapper_cpp = generate_pybind_wrapper(parsed_sig)
+
+    if build_dir is not None:
+        try:
+            os.makedirs(build_dir, exist_ok=True)
+            if not os.access(build_dir, os.W_OK):
+                build_dir = tempfile.mkdtemp(prefix="cuda_hercules_")
+        except OSError:
+            build_dir = tempfile.mkdtemp(prefix="cuda_hercules_")
 
     # Determine if cuda_source is a file path or inline source
     if os.path.isfile(cuda_source):
@@ -379,16 +388,17 @@ def compile_cuda_module(
         f.write(wrapper_cpp)
 
     # Default compilation flags
-    default_cuda_cflags = [
-        "-O3",
-        "--use_fast_math",
+    default_cuda_cflags = ["-O3"]
+    if use_fast_math:
+        default_cuda_cflags.append("--use_fast_math")
+    default_cuda_cflags.extend([
         "-U__CUDA_NO_HALF_OPERATORS__",
         "-U__CUDA_NO_HALF_CONVERSIONS__",
         "-U__CUDA_NO_HALF2_OPERATORS__",
         "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
         "--expt-relaxed-constexpr",
         "--expt-extended-lambda",
-    ]
+    ])
     if extra_cuda_cflags:
         default_cuda_cflags.extend(extra_cuda_cflags)
 
@@ -401,7 +411,8 @@ def compile_cuda_module(
         include_dirs.extend(extra_include_dirs)
 
     module_variant = "alloccache" if interpose_cached_allocators else "plain"
-    module_name = f"cuda_hercules_{func_name}_{source_hash}_{module_variant}"
+    math_variant = "fast" if use_fast_math else "ieee"
+    module_name = f"cuda_hercules_{func_name}_{source_hash}_{module_variant}_{math_variant}"
 
     default_ldflags = []
     if extra_ldflags:

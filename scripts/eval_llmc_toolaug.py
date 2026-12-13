@@ -63,7 +63,7 @@ PROFILE_TIMEOUT_SEC = 900
 
 # Training parameters mirror eval_solution.py / run.py
 TRAINING_STEPS = 20
-BATCH_SIZE = 4
+BATCH_SIZE = 16
 SEQ_LEN = 256
 LEARNING_RATE = 3e-4
 VAL_EVERY = 10
@@ -131,9 +131,9 @@ task specifies will not be accepted.
   - `ops`: map from each required op → file that implements it
 - `generated_project/build.sh` — invoked via `bash build.sh` from generated_project/
 - `generated_project/run.sh` — invoked via
-  `bash run.sh --train-bin <P> --val-bin <P> --steps 20 --batch-size 4 --seq-len 256 \\
+  `bash run.sh --train-bin <P> --val-bin <P> --steps 20 --batch-size 16 --seq-len 256 \\
    --learning-rate 3e-4 --val-every 10 --seed 1337 --dtype bf16 \\
-   --overfit-single-batch 1 [--ref-time-ms <F>]`
+   --overfit-single-batch 1`
 - one or more CUDA/C++ source files listed in `cuda_sources`, containing real
   `__global__` kernels and `<<<>>>` launches
 

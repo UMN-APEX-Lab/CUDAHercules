@@ -12,6 +12,7 @@ Performance: average time per training epoch.
 """
 
 import os
+import shlex
 import sys
 import math
 import numpy as np
@@ -180,15 +181,84 @@ def all_finite(values):
     """Return True iff every numeric value is finite."""
     return all(math.isfinite(v) for v in values)
 
+
+def _detect_cuda_arch_flags():
+    gencode = os.environ.get('CUDA_GENCODE', '').strip()
+    if gencode:
+        return shlex.split(gencode)
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability()
+        arch = f"{major}{minor}"
+        if (major, minor) in {(9, 0), (10, 0), (10, 3), (12, 0), (12, 1)}:
+            return [f'-gencode=arch=compute_{arch}a,code=sm_{arch}a']
+        return [f'-gencode=arch=compute_{arch},code=sm_{arch}']
+    return ['-gencode=arch=compute_80,code=sm_80']
+
+
+def verify_agnn_operators(ref_mod, sol_mod, graph_info):
+    """Directly verify forward and backward operator outputs against reference."""
+    row_ptr, col_idx, num_nodes, num_edges = graph_info
+    g = torch.Generator(device='cuda')
+    g.manual_seed(20260417)
+
+    for in_dim, out_dim, apply_relu in ((INPUT_DIM, HIDDEN_DIM, True), (HIDDEN_DIM, NUM_CLASSES, False)):
+        x_in = torch.randn((num_nodes, in_dim), generator=g, device='cuda', dtype=torch.float32) + 0.15
+        w = torch.randn((in_dim, out_dim), generator=g, device='cuda', dtype=torch.float32) * 0.2
+        grad_out = torch.randn((num_nodes, out_dim), generator=g, device='cuda', dtype=torch.float32)
+
+        ref_out, ref_attn = ref_mod.forward(
+            x_in, w, row_ptr, col_idx, num_nodes, num_edges, apply_relu
+        )
+        sol_out, sol_attn = sol_mod.forward(
+            x_in, w, row_ptr, col_idx, num_nodes, num_edges, apply_relu
+        )
+        torch.cuda.synchronize()
+
+        for name, sol_t, ref_t, atol, rtol in (
+            (f"forward output ({in_dim}->{out_dim})", sol_out, ref_out, 2e-3, 2e-3),
+            (f"edge_attention ({in_dim}->{out_dim})", sol_attn, ref_attn, 1e-4, 1e-3),
+        ):
+            if sol_t.shape != ref_t.shape:
+                return False, f"{name} shape mismatch: {tuple(sol_t.shape)} vs {tuple(ref_t.shape)}"
+            if not bool(torch.isfinite(sol_t).all().item()):
+                return False, f"{name} contains NaN/Inf"
+            if not torch.allclose(sol_t, ref_t, atol=atol, rtol=rtol):
+                max_abs = float((sol_t - ref_t).abs().max().item())
+                return False, f"{name} mismatch vs reference (max_abs={max_abs:.3e})"
+
+        ref_gin, ref_gw = ref_mod.backward(
+            grad_out, x_in, w, ref_attn, ref_out, row_ptr, col_idx, num_nodes, num_edges, apply_relu
+        )
+        sol_gin, sol_gw = sol_mod.backward(
+            grad_out, x_in, w, sol_attn, sol_out, row_ptr, col_idx, num_nodes, num_edges, apply_relu
+        )
+        torch.cuda.synchronize()
+
+        for name, sol_t, ref_t, atol, rtol in (
+            (f"backward grad_input ({in_dim}->{out_dim})", sol_gin, ref_gin, 5e-3, 5e-3),
+            (f"backward grad_weights ({in_dim}->{out_dim})", sol_gw, ref_gw, 1e-1, 5e-3),
+        ):
+            if sol_t.shape != ref_t.shape:
+                return False, f"{name} shape mismatch: {tuple(sol_t.shape)} vs {tuple(ref_t.shape)}"
+            if not bool(torch.isfinite(sol_t).all().item()):
+                return False, f"{name} contains NaN/Inf"
+            if not torch.allclose(sol_t, ref_t, atol=atol, rtol=rtol):
+                max_abs = float((sol_t - ref_t).abs().max().item())
+                rel = max_abs / max(float(ref_t.abs().max().item()), 1e-6)
+                return False, f"{name} mismatch vs reference (max_abs={max_abs:.3e}, rel={rel:.3e})"
+
+    return True, "OK"
+
+
 # -- Main --------------------------------------------------------------------
 
 def main():
     task_dir = os.path.dirname(os.path.abspath(__file__))
-    wrapper_cpp = os.path.join(task_dir, 'wrapper.cpp')
-    ref_cu = os.path.join(task_dir, 'ref_kernel.cu')
+    wrapper_cpp = os.environ.get('KH_AGNN_REF_WRAPPER') or os.path.join(task_dir, 'wrapper.cpp')
+    ref_cu = os.environ.get('KH_AGNN_REF_CU') or os.path.join(task_dir, 'ref_kernel.cu')
     sol_cu = os.path.join(task_dir, 'solution.cu')
 
-    cuda_flags = ['-O3', '--use_fast_math', '--expt-relaxed-constexpr']
+    cuda_flags = ['-O3', '--expt-relaxed-constexpr'] + _detect_cuda_arch_flags()
 
     print("Building reference extension...", flush=True)
     ref_mod = load(name='agnn_ref', sources=[wrapper_cpp, ref_cu],
@@ -221,6 +291,13 @@ def main():
     all_passed = True
 
     print(f"\n=== AGNN Training: N={num_nodes}, E={num_edges}, D={INPUT_DIM} ===")
+
+    op_ok, op_msg = verify_agnn_operators(ref_mod, sol_mod, graph_info)
+    if not op_ok:
+        print(f"Direct AGNN operator verification FAILED: {op_msg}")
+        all_passed = False
+    else:
+        print(f"Direct AGNN operator verification: {op_msg}")
 
     # -- Correctness: both ref and sol should converge --
     torch.manual_seed(123)
@@ -271,9 +348,9 @@ def main():
         print("FAILED (solution did not converge)")
         all_passed = False
 
-    # Check 2: solution final loss is within 3x of reference final loss
-    if all_finite([ref_last, sol_last]) and ref_last > 0 and sol_last / ref_last > 3.0:
-        print(f"FAILED (solution loss {sol_last:.4f} >> ref loss {ref_last:.4f})")
+    # Check 2: solution final loss closely tracks reference final loss
+    if all_finite([ref_last, sol_last]) and ref_last > 0 and sol_last / ref_last > 1.10:
+        print(f"FAILED (solution loss {sol_last:.4f} > 1.10 * ref loss {ref_last:.4f})")
         all_passed = False
 
     if all_passed:
@@ -302,9 +379,9 @@ def main():
         print(f"Ref time: {ref_avg:.4f} ms (avg over {BENCHMARK_EPOCHS} epochs, min: {ref_min:.4f} ms)")
         print(f"Kernel time: {sol_avg:.4f} ms (avg over {BENCHMARK_EPOCHS} epochs, min: {sol_min:.4f} ms)")
 
-        if sol_min > 0:
-            speedup = ref_min / sol_min
-            print(f"Speedup: {speedup:.4f}x (ref_min / kernel_min)")
+        if sol_avg > 0:
+            speedup = ref_avg / sol_avg
+            print(f"Speedup: {speedup:.4f}x (ref_avg / kernel_avg)")
 
     if not all_passed:
         sys.exit(1)

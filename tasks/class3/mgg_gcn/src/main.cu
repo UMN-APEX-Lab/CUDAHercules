@@ -2,6 +2,8 @@
 #include <iostream>
 #include <stdio.h>
 #include <ctime>
+#include <cmath>
+#include <cstdint>
 #include <algorithm>
 
 #include <mpi.h>
@@ -28,6 +30,26 @@ using nidType = int;
 
 using namespace cudl;
 using namespace std;
+
+__host__ __device__ inline float deterministic_embed_val(nidType gid, int d) {
+    uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(gid)) * 1315423911ULL
+               + static_cast<uint64_t>(static_cast<uint32_t>(d)) * 2654435761ULL;
+    h ^= (h >> 16);
+    int bucket = static_cast<int>(h & 0xFFULL) - 128;
+    return 0.01f * static_cast<float>(bucket);
+}
+
+__global__ void init_deterministic_embeddings_kernel(
+    float* buf, nidType lb, nidType count, int dim
+) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(count) * dim;
+    if (idx < total) {
+        nidType local_row = static_cast<nidType>(idx / dim);
+        int d = static_cast<int>(idx % dim);
+        buf[idx] = deterministic_embed_val(lb + local_row, d);
+    }
+}
 
 int main(int argc, char* argv[]){
 	
@@ -123,10 +145,11 @@ int main(int argc, char* argv[]){
     gpuErrchk(cudaMalloc((void**)&d_buff_2, static_cast<size_t>(nodesPerPE) * max_dim * sizeof(float)));
    
     h_input = (float *) malloc (static_cast<size_t>(nodesPerPE) * max_dim_1 * sizeof(float));                  // CPU host memory (input)
-    // h_output = (float *) malloc (nodesPerPE * hiddenSize * sizeof(float));         //  CPU host memory (output)
-    // hsp_output_1 = (float *) malloc (nodesPerPE * outdim * sizeof(float));         //  CPU host memory (output)
-    std::fill_n(h_input, static_cast<size_t>(nodesPerPE)*dim, 1.0f);                                 // filled with all ones for input embeddings.
-    // std::fill_n(h_output, nodesPerPE*hiddenSize, 0.0f);                         // filled with all zeros for output embeddings.
+    for (nidType i = 0; i < nodesPerPE; i++) {
+        for (int d = 0; d < dim; d++) {
+            h_input[static_cast<size_t>(i) * dim + d] = deterministic_embed_val(lb + i, d);
+        }
+    }
     
      /*
     gpuErrchk(cudaMemcpy(d_input, h_input, nodesPerPE * dim * sizeof(float), cudaMemcpyHostToDevice));
@@ -195,43 +218,116 @@ int main(int argc, char* argv[]){
         gpuErrchk(cudaMemcpy(h_output_ref, d_output_ref, numNodes * dim * sizeof(float), cudaMemcpyDeviceToHost));
     }
     #endif
-    MPI_Barrier(MPI_COMM_WORLD); 
+    // Direct local + cross-GPU NVSHMEM SpMM correctness check + warmup on all PEs
+    {
+        nidType local_count = ub - lb;
+        size_t total_elems = static_cast<size_t>(nodesPerPE) * hiddenSize;
+        int threads = 256;
+        int blocks = static_cast<int>((total_elems + threads - 1) / threads);
+        gpuErrchk(cudaMemset(d_buff_nvshmem, 0, nvshmem_alloc_sz));
+        if (local_count > 0 && blocks > 0) {
+            init_deterministic_embeddings_kernel<<<blocks, threads>>>(
+                d_buff_nvshmem, lb, local_count, hiddenSize);
+        }
+        gpuErrchk(cudaMemset(d_buff_2, 0, static_cast<size_t>(nodesPerPE) * max_dim * sizeof(float)));
+        gpuErrchk(cudaDeviceSynchronize());
+        MPI_Barrier(MPI_COMM_WORLD);
 
-    //
-    // Compute on each GPU device.
-    //
-    // for (int i = 0; i < 10; i++)
-    // {
-    //     mgg_SAG_np_div(dsp_out, d_input, d_row_ptr_l, d_col_ind_l, d_row_ptr_r, d_col_ind_r,
-    //                     lb, ub, dim, nodesPerPE, mype_node, partSize, warpPerBlock, interleaved_dist);
-    //     MPI_Barrier(MPI_COMM_WORLD); 
-    // }
-    
-    int num_profiles = 100;
-    std::clock_t c_start = std::clock();    
+        mgg_SAG_np_div(
+            d_buff_2, d_buff_nvshmem,
+            d_row_ptr_l, d_col_ind_l, d_row_ptr_r, d_col_ind_r,
+            lb, ub, hiddenSize, nodesPerPE, mype_node,
+            partSize, warpPerBlock, interleaved_dist);
+        gpuErrchk(cudaDeviceSynchronize());
+        MPI_Barrier(MPI_COMM_WORLD);
+
+        int local_ok = 1;
+        const int num_samples = std::min<int>(1024, std::max<int>(0, local_count));
+        std::vector<float> got_row(hiddenSize, 0.0f);
+        std::vector<double> exp_row(hiddenSize, 0.0);
+        for (int s = 0; s < num_samples && local_ok; s++) {
+            nidType local_r = static_cast<nidType>(
+                (static_cast<int64_t>(s) * local_count) / num_samples);
+            nidType gid = lb + local_r;
+            gpuErrchk(cudaMemcpy(
+                got_row.data(),
+                d_buff_2 + static_cast<size_t>(local_r) * hiddenSize,
+                hiddenSize * sizeof(float),
+                cudaMemcpyDeviceToHost));
+            std::fill(exp_row.begin(), exp_row.end(), 0.0);
+            for (nidType e = global_row_ptr[gid]; e < global_row_ptr[gid + 1]; e++) {
+                nidType nbr = global_col_ind[e];
+                for (int d = 0; d < hiddenSize; d++) {
+                    exp_row[d] += static_cast<double>(deterministic_embed_val(nbr, d));
+                }
+            }
+            for (int d = 0; d < hiddenSize; d++) {
+                float got = got_row[d];
+                float expv = static_cast<float>(exp_row[d]);
+                float tol = 1e-2f + 2e-3f * std::fabs(expv);
+                if (!std::isfinite(got) || std::fabs(got - expv) > tol) {
+                    printf("PE-%d validation mismatch at node %d (local %d) dim %d: got %.6f vs ref %.6f\n",
+                           mype_node, gid, local_r, d, got, expv);
+                    local_ok = 0;
+                    break;
+                }
+            }
+        }
+        int global_ok = 0;
+        MPI_Allreduce(&local_ok, &global_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if (mype_node == 0) {
+            printf("Validation status: %s\n", global_ok ? "True" : "False");
+        }
+        if (!global_ok) {
+            nvshmem_finalize();
+            MPI_Finalize();
+            return 1;
+        }
+
+        // Restore buffers and run 2 end-to-end warmup iterations before timing
+        gpuErrchk(cudaMemcpy(d_buff_1, h_input, static_cast<size_t>(nodesPerPE) * dim * sizeof(float), cudaMemcpyHostToDevice));
+        gpuErrchk(cudaMemset(d_buff_2, 0, static_cast<size_t>(nodesPerPE) * max_dim * sizeof(float)));
+        gpuErrchk(cudaMemset(d_buff_nvshmem, 0, nvshmem_alloc_sz));
+        for (int w = 0; w < 2; w++) {
+            dense_beg_new_forward(dp1);
+            gpuErrchk(cudaDeviceSynchronize());
+            MPI_Barrier(MPI_COMM_WORLD);
+            mgg_SAG_np_div(d_buff_2, dp1->d_out, d_row_ptr_l, d_col_ind_l, d_row_ptr_r, d_col_ind_r,
+                            lb, ub, hiddenSize, nodesPerPE, mype_node, partSize, warpPerBlock, interleaved_dist);
+            dense_hidden_new_forward(dp2);
+            gpuErrchk(cudaDeviceSynchronize());
+            MPI_Barrier(MPI_COMM_WORLD);
+            mgg_SAG_np_div(d_buff_1, dp2->d_out, d_row_ptr_l, d_col_ind_l, d_row_ptr_r, d_col_ind_r,
+                            lb, ub, outdim, nodesPerPE, mype_node, partSize, warpPerBlock, interleaved_dist);
+            softmax_new_forward(smx2);
+        }
+        gpuErrchk(cudaMemcpy(d_buff_1, h_input, static_cast<size_t>(nodesPerPE) * dim * sizeof(float), cudaMemcpyHostToDevice));
+        gpuErrchk(cudaMemset(d_buff_2, 0, static_cast<size_t>(nodesPerPE) * max_dim * sizeof(float)));
+        gpuErrchk(cudaMemset(d_buff_nvshmem, 0, nvshmem_alloc_sz));
+        gpuErrchk(cudaDeviceSynchronize());
+    }
     MPI_Barrier(MPI_COMM_WORLD);
-    t1 = MPI_Wtime(); 
+
+    int num_profiles = 100;
+    MPI_Barrier(MPI_COMM_WORLD);
+    double pe_t0 = MPI_Wtime();
+    t1 = pe_t0;
 
     for (int i = 0; i < num_profiles; i++)
     {
         dense_beg_new_forward(dp1);
         mgg_SAG_np_div(d_buff_2, dp1->d_out, d_row_ptr_l, d_col_ind_l, d_row_ptr_r, d_col_ind_r,
                         lb, ub, hiddenSize, nodesPerPE, mype_node, partSize, warpPerBlock, interleaved_dist);
-        // MPI_Barrier(MPI_COMM_WORLD); 
-        // MPI_Barrier(MPI_COMM_WORLD); 
-        // nvshmem_float_sum_reduce(NVSHMEMX_TEAM_NODE, dp2->d_W_new, dp2->d_W, dp2->dim1*dp2->dim2);
 
         dense_hidden_new_forward(dp2);
         mgg_SAG_np_div(d_buff_1, dp2->d_out, d_row_ptr_l, d_col_ind_l, d_row_ptr_r, d_col_ind_r,
                         lb, ub, outdim, nodesPerPE, mype_node, partSize, warpPerBlock, interleaved_dist);
-        // MPI_Barrier(MPI_COMM_WORLD); 
-        // MPI_Barrier(MPI_COMM_WORLD); 
-        // nvshmem_float_sum_reduce(NVSHMEMX_TEAM_NODE, dp2->d_W_new, dp2->d_W, dp2->dim1*dp2->dim2);
         softmax_new_forward(smx2);
     }
 
-    std::clock_t c_end = std::clock();
-    float time_elapsed_ms = 1000.0 * (c_end-c_start) / CLOCKS_PER_SEC / num_profiles;
+    gpuErrchk(cudaDeviceSynchronize());
+    double pe_t1 = MPI_Wtime();
+    float time_elapsed_ms = static_cast<float>((pe_t1 - pe_t0) * 1e3 / num_profiles);
     printf("PE-%d, Total (ms): %.3f\n", mype_node, time_elapsed_ms);
     MPI_Barrier(MPI_COMM_WORLD); 
     t2 = MPI_Wtime(); 

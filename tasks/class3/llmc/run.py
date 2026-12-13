@@ -2,7 +2,7 @@
 """
 llm.c GPT-2 Training Benchmark -- CUDA-Hercules Class 3
 
-Builds llm.c from source and trains GPT-2 (124M) on TinyShakespeare,
+Builds llm.c from source and trains GPT-2 large (774M, d36) on TinyShakespeare,
 measuring training throughput and loss convergence.
 
 LLM optimizes: llmc/attention.cuh (attention forward/backward kernels)
@@ -148,7 +148,7 @@ def main():
     prepare_data()
     build()
 
-    print(f"\n=== llm.c Training Benchmark: GPT-2 124M, TinyShakespeare ===\n", flush=True)
+    print(f"\n=== llm.c Training Benchmark: GPT-2 774M (d36), TinyShakespeare ===\n", flush=True)
 
     r = run()
 

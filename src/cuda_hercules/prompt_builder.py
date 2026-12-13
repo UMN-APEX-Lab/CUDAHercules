@@ -96,6 +96,9 @@ PROMPT_CONTEXT_FILES = {
         "build_contract.md",
         "project_manifest_example.json",
     ],
+    "class4/groth16_prover": [
+        "groth16_api.h",
+    ],
 }
 
 

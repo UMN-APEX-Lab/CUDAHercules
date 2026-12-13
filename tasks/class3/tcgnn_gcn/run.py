@@ -42,13 +42,69 @@ WARMUP_EPOCHS = 10
 BENCHMARK_EPOCHS = int(os.environ.get('KH_BENCHMARK', '0')) or 200
 CORRECTNESS_EPOCHS = 50
 MAX_LOSS_RATIO = 1.1
+import shlex
+
 CORRECTNESS_SEEDS = [123, 456, 789]
 BENCHMARK_SEED = 2025
-TORCH_CUDA_ARCH_LIST = "8.0+PTX"
-AMPERE_GENCODE_FLAGS = [
-    "-gencode", "arch=compute_80,code=sm_80",
-    "-gencode", "arch=compute_80,code=compute_80",
-]
+SPMM_REL_L2_TOL = 1.5e-2
+SPMM_ATOL = 5e-2
+SPMM_RTOL = 2.5e-2
+
+
+def _detect_cuda_arch_flags():
+    """Compile for the live GPU (or honor CUDA_GENCODE if provided)."""
+    raw_gencode = os.environ.get("CUDA_GENCODE", "").strip()
+    if raw_gencode:
+        return shlex.split(raw_gencode)
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability()
+        sm = major * 10 + minor
+        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+        tgt = f"{sm}a" if sm in (90, 100, 101, 103, 110, 120, 121) else str(sm)
+        return ["-gencode", f"arch=compute_{tgt},code=sm_{tgt}"]
+    os.environ["TORCH_CUDA_ARCH_LIST"] = "8.0+PTX"
+    return [
+        "-gencode", "arch=compute_80,code=sm_80",
+        "-gencode", "arch=compute_80,code=compute_80",
+    ]
+
+
+def verify_spmm_operator(graph_name, num_nodes, graph_data, ref_mod, sol_mod, dims):
+    """Directly verify SpMM forward outputs against an independent CSR oracle and reference."""
+    row_ptr_gpu, col_idx_gpu, bp_gpu, etc_gpu, etr_gpu = graph_data
+    num_edges = int(col_idx_gpu.numel())
+    crow = row_ptr_gpu.to(torch.int64)
+    col = col_idx_gpu.to(torch.int64)
+    vals = torch.ones(num_edges, device="cuda", dtype=torch.float32)
+    adj = torch.sparse_csr_tensor(crow, col, vals, size=(num_nodes, num_nodes))
+
+    for dim in dims:
+        gen = torch.Generator(device="cuda")
+        gen.manual_seed(9001 + dim)
+        # Non-zero-mean input exposes dropped feature tiles or row/column truncation
+        x = torch.randn(num_nodes, dim, device="cuda", generator=gen) + 0.25
+        oracle_out = torch.sparse.mm(adj, x)
+        ref_out = ref_mod.forward(x, row_ptr_gpu, col_idx_gpu, bp_gpu, etc_gpu, etr_gpu)[0]
+        sol_out = sol_mod.forward(x, row_ptr_gpu, col_idx_gpu, bp_gpu, etc_gpu, etr_gpu)[0]
+        torch.cuda.synchronize()
+
+        if sol_out.shape != oracle_out.shape or not bool(torch.isfinite(sol_out).all()):
+            print(f"FAILED [{graph_name}] (SpMM operator produced invalid shape or non-finite values at dim={dim})")
+            return False
+
+        denom = oracle_out.norm().clamp_min(1e-6)
+        rel_l2_oracle = ((sol_out - oracle_out).norm() / denom).item()
+        rel_l2_ref = ((sol_out - ref_out).norm() / ref_out.norm().clamp_min(1e-6)).item()
+        close_oracle = torch.allclose(sol_out, oracle_out, atol=SPMM_ATOL, rtol=SPMM_RTOL)
+        close_ref = torch.allclose(sol_out, ref_out, atol=SPMM_ATOL, rtol=SPMM_RTOL)
+        if not ((rel_l2_oracle <= SPMM_REL_L2_TOL and close_oracle) or (rel_l2_ref <= SPMM_REL_L2_TOL and close_ref)):
+            max_diff = (sol_out - oracle_out).abs().max().item()
+            print(
+                f"FAILED [{graph_name}] (SpMM operator mismatch at dim={dim}: "
+                f"rel_l2_oracle={rel_l2_oracle:.4e}, rel_l2_ref={rel_l2_ref:.4e}, max_diff={max_diff:.4e})"
+            )
+            return False
+    return True
 
 
 def resolve_graph_names():
@@ -176,7 +232,7 @@ def train_epochs(model, x, labels, num_classes, num_epochs, optimizer):
 
 def benchmark_training(model, x, labels, num_classes, warmup_epochs, timed_epochs):
     """Warmup then time timed_epochs, return per-epoch times in ms."""
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
 
     # Warmup
     for _ in range(warmup_epochs):
@@ -243,8 +299,8 @@ def run_correctness_trial(seed, graph_data, input_dim, output_dim, num_classes, 
     sol_model = GCN(sol_gcn_fn, graph_data, input_dim, HIDDEN_DIM, output_dim, NUM_LAYERS).cuda()
     sol_model.load_state_dict(ref_model.state_dict())
 
-    ref_opt = torch.optim.Adam(ref_model.parameters(), lr=0.01)
-    sol_opt = torch.optim.Adam(sol_model.parameters(), lr=0.01)
+    ref_opt = torch.optim.Adam(ref_model.parameters(), lr=0.001)
+    sol_opt = torch.optim.Adam(sol_model.parameters(), lr=0.001)
 
     ref_losses = train_epochs(ref_model, x, labels, num_classes, CORRECTNESS_EPOCHS, ref_opt)
     sol_losses = train_epochs(sol_model, x, labels, num_classes, CORRECTNESS_EPOCHS, sol_opt)
@@ -265,7 +321,7 @@ def run_correctness_trial(seed, graph_data, input_dim, output_dim, num_classes, 
     }
 
 
-def evaluate_graph(graph_name, graph_spec, ref_mod, ref_gcn_fn, sol_gcn_fn):
+def evaluate_graph(graph_name, graph_spec, ref_mod, sol_mod, ref_gcn_fn, sol_gcn_fn):
     graph_file = os.path.join(TASK_DIR, "data", f"{graph_name}.npz")
     if not os.path.isfile(graph_file):
         raise FileNotFoundError(f"Graph data not found: {graph_file}")
@@ -296,7 +352,9 @@ def evaluate_graph(graph_name, graph_spec, ref_mod, ref_gcn_fn, sol_gcn_fn):
 
     print(f"=== GCN Training: {graph_name} ===")
 
-    local_passed = True
+    local_passed = verify_spmm_operator(
+        graph_name, num_nodes, graph_data, ref_mod, sol_mod, [HIDDEN_DIM, output_dim]
+    )
     seed_results = []
 
     for seed in CORRECTNESS_SEEDS:
@@ -430,19 +488,19 @@ def evaluate_graph(graph_name, graph_spec, ref_mod, ref_gcn_fn, sol_gcn_fn):
 def main():
     task_dir = os.path.dirname(os.path.abspath(__file__))
     wrapper_cpp = os.path.join(task_dir, 'wrapper.cpp')
-    ref_cu = os.path.join(task_dir, 'ref_kernel.cu')
+    ref_wrapper_cpp = os.environ.get('KH_TCGNN_REF_WRAPPER') or wrapper_cpp
+    ref_cu = os.environ.get('KH_TCGNN_REF_CU') or os.path.join(task_dir, 'ref_kernel.cu')
     sol_cu = os.path.join(task_dir, 'solution.cu')
-    os.environ["TORCH_CUDA_ARCH_LIST"] = TORCH_CUDA_ARCH_LIST
+    arch_flags = _detect_cuda_arch_flags()
 
     cuda_flags = [
         '-O3',
-        '--use_fast_math',
         '--expt-relaxed-constexpr',
-        *AMPERE_GENCODE_FLAGS,
+        *arch_flags,
     ]
 
     print("Building reference extension...", flush=True)
-    ref_mod = load(name='tcgnn_ref', sources=[wrapper_cpp, ref_cu],
+    ref_mod = load(name='tcgnn_ref', sources=[ref_wrapper_cpp, ref_cu],
                    extra_cuda_cflags=cuda_flags, verbose=False)
 
     print("Building solution extension...", flush=True)
@@ -459,7 +517,9 @@ def main():
     results = []
     all_passed = True
     for graph_name in graph_names:
-        graph_result = evaluate_graph(graph_name, GRAPH_SPECS[graph_name], ref_mod, ref_gcn_fn, sol_gcn_fn)
+        graph_result = evaluate_graph(
+            graph_name, GRAPH_SPECS[graph_name], ref_mod, sol_mod, ref_gcn_fn, sol_gcn_fn
+        )
         results.append(graph_result)
         all_passed = all_passed and graph_result["correct"]
 

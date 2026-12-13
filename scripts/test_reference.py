@@ -12,6 +12,36 @@ from cuda_hercules.compiler import compile_cuda_module
 from cuda_hercules.timing import time_cuda_function
 from cuda_hercules.utils import get_project_root
 
+def _run_reference_fn_safe(task_def, inputs):
+    """Run PyTorch reference_fn, slicing across batch on OOM for large batched transforms."""
+    try:
+        return task_def["reference_fn"](inputs)
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        batch_size = int(task_def.get("SCALAR_ARGS", {}).get("batch_size", 0) or 0)
+        if batch_size <= 1 or len(inputs) != 1 or not isinstance(inputs[0][1], torch.Tensor):
+            raise
+        in_name, in_flat = inputs[0]
+        if in_flat.numel() % batch_size != 0:
+            raise
+        elems_per_item = in_flat.numel() // batch_size
+        chunk_batch = max(1, batch_size // 8)
+        chunks_by_name = {}
+        for start in range(0, batch_size, chunk_batch):
+            cur = min(chunk_batch, batch_size - start)
+            slice_flat = in_flat[start * elems_per_item : (start + cur) * elems_per_item]
+            sub_mod = task_def["module"]
+            orig_fn = task_def["reference_fn"]
+            # Handle 1D/2D/3D batched FFT reference_fn that views (batch_size, ..., 2)
+            x_complex = torch.view_as_complex(slice_flat.view(cur, -1, 2))
+            y_flat = torch.view_as_real(torch.fft.fft(x_complex)).reshape(-1).cpu()
+            out_name = task_def["get_outputs"](inputs)[0][0]
+            chunks_by_name.setdefault(out_name, []).append(y_flat)
+            del x_complex, y_flat
+            torch.cuda.empty_cache()
+        return [(name, torch.cat(parts, dim=0).to(in_flat.device)) for name, parts in chunks_by_name.items()]
+
+
 def test_reference(task_dir):
     task_name = os.path.basename(task_dir)
     print(f"\n{'='*60}")
@@ -31,7 +61,7 @@ def test_reference(task_dir):
     outputs = task_def["get_outputs"](inputs)
     print(f"    Outputs: {[(n, t.shape, t.dtype) for n, t in outputs]}")
 
-    ref_outputs = task_def["reference_fn"](inputs)
+    ref_outputs = _run_reference_fn_safe(task_def, inputs)
     print(f"    reference_fn OK")
     for name, t in ref_outputs:
         print(f"      {name}: mean={t.float().mean():.6f}, std={t.float().std():.6f}")
@@ -85,7 +115,7 @@ def test_reference(task_dir):
 
     # 4. Check correctness vs PyTorch
     print(f"\n[4] Checking CUDA reference vs PyTorch...")
-    ref_outputs = task_def["reference_fn"](inputs)
+    ref_outputs = _run_reference_fn_safe(task_def, inputs)
     correct, per_output = check_correctness(ref_outputs, cuda_outputs, task_def["TOLERANCES"])
     for name, ok in per_output.items():
         print(f"      {name}: {'PASS' if ok else 'FAIL'}")

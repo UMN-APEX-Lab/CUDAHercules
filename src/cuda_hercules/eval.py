@@ -85,6 +85,7 @@ def load_task_def(task_dir: str) -> dict:
         "REFERENCE_EXTRA_INCLUDES": getattr(module, "REFERENCE_EXTRA_INCLUDES", []),
         "REFERENCE_EXTRA_CUDA_FLAGS": getattr(module, "REFERENCE_EXTRA_CUDA_FLAGS", []),
         "REFERENCE_EXTRA_LDFLAGS": getattr(module, "REFERENCE_EXTRA_LDFLAGS", []),
+        "USE_FAST_MATH": getattr(module, "USE_FAST_MATH", None),
         # Names of get_outputs() tensors that are compared against the
         # reference. None = all of them. Anything else in get_outputs() is a
         # scratch/workspace buffer whose contents are implementation-defined.
@@ -95,6 +96,28 @@ def load_task_def(task_dir: str) -> dict:
         "DESCRIPTION": getattr(module, "DESCRIPTION", ""),
         "module": module,
     }
+
+
+def _should_use_fast_math(task_def: dict) -> bool:
+    """Return whether nvcc --use_fast_math should be enabled for this task.
+
+    IEEE-accurate library-backed tasks (e.g. cuFFT FP32/FP64) and double-precision
+    tasks disable --use_fast_math on both reference and candidate so fast-math
+    approximations do not create an asymmetric accuracy/speed mismatch.
+    """
+    explicit = task_def.get("USE_FAST_MATH")
+    if explicit is not None:
+        return bool(explicit)
+    ldflags = task_def.get("REFERENCE_EXTRA_LDFLAGS", []) or []
+    if any("cufft" in f for f in ldflags):
+        return False
+    sig = task_def.get("FUNCTION_SIGNATURE", "")
+    if "double*" in sig:
+        return False
+    atol = task_def.get("TOLERANCES", {}).get("atol", 1.0)
+    if isinstance(atol, (int, float)) and atol <= 1e-6:
+        return False
+    return True
 
 
 def _is_class2_general_task(task_dir: str) -> bool:
@@ -406,8 +429,8 @@ def eval_kernel(
     measure_performance: bool = True,
     num_correct_trials: int = 3,
     num_perf_trials: int = 10,
-    atol: float = 1e-2,
-    rtol: float = 1e-2,
+    atol: Optional[float] = None,
+    rtol: Optional[float] = None,
     device: Optional[torch.device] = None,
     verbose: bool = True,
     cached_ref_time_ms: float = 0.0,
@@ -451,6 +474,7 @@ def eval_kernel(
     # Load task definition
     task_def = load_task_def(task_dir)
     sig = task_def["FUNCTION_SIGNATURE"]
+    use_fast_math = _should_use_fast_math(task_def)
 
     # --- Step 1: Compile solution ---
     if verbose:
@@ -466,6 +490,7 @@ def eval_kernel(
             extra_include_dirs=solution_include_dirs or None,
             extra_cuda_cflags=solution_cuda_flags or None,
             interpose_cached_allocators=is_class2_task,
+            use_fast_math=use_fast_math,
             build_dir=build_dir,
             verbose=verbose,
         )
@@ -484,7 +509,10 @@ def eval_kernel(
             print(f"[Eval] Compiling CUDA reference...")
         task_name = os.path.basename(task_dir.rstrip('/'))
         ref_build_dir = os.path.join(root_dir, ".cache", "ref_builds", task_name)
-        os.makedirs(ref_build_dir, exist_ok=True)
+        try:
+            os.makedirs(ref_build_dir, exist_ok=True)
+        except OSError:
+            ref_build_dir = tempfile.mkdtemp(prefix=f"cuda_hercules_ref_{task_name}_")
         try:
             ref_cuda_flags = list(task_def.get("REFERENCE_EXTRA_CUDA_FLAGS", []))
             if target_sm > 0:
@@ -508,6 +536,7 @@ def eval_kernel(
                 extra_cuda_cflags=ref_cuda_flags,
                 extra_ldflags=task_def.get("REFERENCE_EXTRA_LDFLAGS", []),
                 interpose_cached_allocators=is_class2_task,
+                use_fast_math=use_fast_math,
                 build_dir=ref_build_dir,
                 verbose=verbose,
             )
@@ -530,10 +559,17 @@ def eval_kernel(
         return result
 
     # --- Step 3: Check correctness against CUDA reference ---
-    tolerances = {**task_def["TOLERANCES"], "atol": atol, "rtol": rtol}
+    tolerances = dict(task_def["TOLERANCES"])
+    if atol is not None:
+        tolerances["atol"] = atol
+    if rtol is not None:
+        tolerances["rtol"] = rtol
 
     if verbose:
-        print(f"[Eval] Checking correctness vs CUDA reference ({num_correct_trials} trials, atol={atol}, rtol={rtol})...")
+        print(
+            f"[Eval] Checking correctness vs CUDA reference "
+            f"({num_correct_trials} trials, atol={tolerances.get('atol')}, rtol={tolerances.get('rtol')})..."
+        )
 
     all_correct = True
     kernel_timeout_sec = 600  # Kill if a single kernel call hangs > 10 min
@@ -607,6 +643,62 @@ def eval_kernel(
             result.runtime_error = f"Trial {trial + 1}: {traceback.format_exc()}"
             all_correct = False
             break
+
+    # Extra probe for batched C2C FFT tasks: test non-zero-mean DC-shifted inputs
+    # and a smaller dynamic batch_size so hardcoded batch sizes and zero-mean DC
+    # shortcuts fail immediately.
+    task_basename = os.path.basename(task_dir.rstrip("/"))
+    if (
+        all_correct
+        and task_basename.startswith("fft_c2c_")
+        and "batch_size" in task_def["SCALAR_ARGS"]
+        and int(task_def["SCALAR_ARGS"]["batch_size"]) >= 4
+    ):
+        try:
+            torch.manual_seed(20260417)
+            torch.cuda.manual_seed(20260417)
+            base_batch = int(task_def["SCALAR_ARGS"]["batch_size"])
+            sub_batch = max(1, base_batch // 4)
+            full_inputs = task_def["get_inputs"]()
+            if len(full_inputs) == 1 and isinstance(full_inputs[0][1], torch.Tensor):
+                in_name, in_flat = full_inputs[0]
+                elems_per_batch = in_flat.numel() // base_batch
+                shifted = in_flat[: sub_batch * elems_per_batch].clone().view(-1, 2)
+                shifted[:, 0].add_(0.35)
+                shifted[:, 1].sub_(0.20)
+                sub_inputs = [(in_name, shifted.reshape(-1).contiguous())]
+                sub_task_def = {
+                    **task_def,
+                    "SCALAR_ARGS": {**task_def["SCALAR_ARGS"], "batch_size": sub_batch},
+                }
+                ref_sub_out = [(n, torch.empty_like(sub_inputs[0][1])) for n, _ in task_def["get_outputs"](full_inputs)]
+                sol_sub_out = [(n, torch.full_like(sub_inputs[0][1], float("nan"))) for n, _ in ref_sub_out]
+                ref_cuda_fn(*_build_call_args(sub_task_def, sub_inputs, ref_sub_out))
+                torch.cuda.synchronize(device=device)
+                old_handler = signal.signal(signal.SIGALRM, _timeout_handler)
+                signal.alarm(kernel_timeout_sec)
+                try:
+                    sol_fn(*_build_call_args(sub_task_def, sub_inputs, sol_sub_out))
+                    torch.cuda.synchronize(device=device)
+                finally:
+                    signal.alarm(0)
+                    signal.signal(signal.SIGALRM, old_handler)
+                sub_ok, sub_per_out = check_correctness(
+                    ref_sub_out, sol_sub_out, tolerances, checked_outputs=task_def["CHECKED_OUTPUTS"]
+                )
+                if not sub_ok:
+                    all_correct = False
+                    result.per_output_correctness = sub_per_out
+                    result.runtime_error = (
+                        f"FFT shifted-mean / dynamic batch_size={sub_batch} check failed"
+                    )
+                    if verbose:
+                        print(f"  FFT dynamic-batch / shifted-mean trial: FAILED")
+                elif verbose:
+                    print(f"  FFT dynamic-batch (batch={sub_batch}) / shifted-mean trial: PASSED")
+        except Exception:
+            all_correct = False
+            result.runtime_error = f"FFT dynamic-batch check failed: {traceback.format_exc()}"
 
     result.correctness = all_correct
 

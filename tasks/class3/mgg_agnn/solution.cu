@@ -74,7 +74,7 @@ __global__ void naive_agnn_backward_kernel(
         int nid = column_index[e];
         float attn = edge_attention[e];
         for (int d = 0; d < dim; d++) {
-            grad_input[node * dim + d] += attn * grad_output[nid * dim + d];
+            atomicAdd(&grad_input[nid * dim + d], attn * grad_output[node * dim + d]);
         }
     }
 }

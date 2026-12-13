@@ -153,6 +153,35 @@ bool save_ref_forces(const char* filename, int N,
     return true;
 }
 
+bool save_ref_final_state(const char* filename, int N,
+    const double* d_x, const double* d_y, const double* d_z,
+    const double* d_vx, const double* d_vy, const double* d_vz,
+    const double* d_pe, const double* d_ke) {
+    std::vector<double> x(N), y(N), z(N), vx(N), vy(N), vz(N), pe(N), ke(N);
+    cudaMemcpy(x.data(), d_x, N*8, cudaMemcpyDeviceToHost);
+    cudaMemcpy(y.data(), d_y, N*8, cudaMemcpyDeviceToHost);
+    cudaMemcpy(z.data(), d_z, N*8, cudaMemcpyDeviceToHost);
+    cudaMemcpy(vx.data(), d_vx, N*8, cudaMemcpyDeviceToHost);
+    cudaMemcpy(vy.data(), d_vy, N*8, cudaMemcpyDeviceToHost);
+    cudaMemcpy(vz.data(), d_vz, N*8, cudaMemcpyDeviceToHost);
+    cudaMemcpy(pe.data(), d_pe, N*8, cudaMemcpyDeviceToHost);
+    cudaMemcpy(ke.data(), d_ke, N*8, cudaMemcpyDeviceToHost);
+    FILE* f = fopen(filename, "wb");
+    if (!f) { printf("ERROR: cannot write %s\n", filename); return false; }
+    fwrite(&N, 4, 1, f);
+    fwrite(x.data(), 8, N, f);
+    fwrite(y.data(), 8, N, f);
+    fwrite(z.data(), 8, N, f);
+    fwrite(vx.data(), 8, N, f);
+    fwrite(vy.data(), 8, N, f);
+    fwrite(vz.data(), 8, N, f);
+    fwrite(pe.data(), 8, N, f);
+    fwrite(ke.data(), 8, N, f);
+    fclose(f);
+    printf("  Saved reference final MD state: %s (%d atoms)\n", filename, N);
+    return true;
+}
+
 struct ForceRef {
     int N;
     std::vector<double> fx, fy, fz, pe;
@@ -193,18 +222,27 @@ ForceCompareResult compare_forces(int N, const double* d_fx, const double* d_fy,
     cudaMemcpy(fz.data(), d_fz, N*8, cudaMemcpyDeviceToHost);
     cudaMemcpy(pe.data(), d_pe, N*8, cudaMemcpyDeviceToHost);
 
-    // First pass: compute average force magnitude for threshold
-    double sum_fmag = 0;
+    double sum_fmag = 0, sum_pemag = 0;
     for (int i = 0; i < N; i++) {
         sum_fmag += sqrt(ref.fx[i]*ref.fx[i] + ref.fy[i]*ref.fy[i] + ref.fz[i]*ref.fz[i]);
+        sum_pemag += fabs(ref.pe[i]);
     }
     double avg_fmag = sum_fmag / N;
+    double avg_pemag = fmax(sum_pemag / N, 1e-8);
     // Skip relative error for atoms with |F| < 1e-6 * avg (e.g. symmetric crystal sites)
     double fmag_floor = avg_fmag * 1e-6;
 
     double sum_sq = 0;
     int n_rel_checked = 0;
+    bool all_finite = true;
     for (int i = 0; i < N; i++) {
+        if (!std::isfinite(fx[i]) || !std::isfinite(fy[i]) || !std::isfinite(fz[i]) || !std::isfinite(pe[i])) {
+            all_finite = false;
+            c.max_abs_err = INFINITY;
+            c.max_rel_err = INFINITY;
+            c.max_pe_err = INFINITY;
+            break;
+        }
         double efx = fabs(fx[i] - ref.fx[i]);
         double efy = fabs(fy[i] - ref.fy[i]);
         double efz = fabs(fz[i] - ref.fz[i]);
@@ -223,8 +261,8 @@ ForceCompareResult compare_forces(int N, const double* d_fx, const double* d_fy,
             n_rel_checked++;
         }
     }
-    c.rms_err = sqrt(sum_sq / (3.0 * N));
-    c.correct = (c.max_rel_err < tol);
+    c.rms_err = all_finite ? sqrt(sum_sq / (3.0 * N)) : INFINITY;
+    c.correct = all_finite && (c.max_rel_err < tol) && (c.max_pe_err / avg_pemag < fmax(tol * 2.0, 1e-3));
     return c;
 }
 
@@ -342,14 +380,14 @@ struct RunResult {
 // ═══════════════════════════════════════════════════════════════════════
 
 RunResult run_lj(const char* xyz_file, int steps, double dt, double T, double mass,
-                 const char* ref_file, bool save_ref, double force_tol) {
+                 const char* ref_file, const char* ref_final_file, bool save_ref, double force_tol) {
     RunResult res = {}; res.force.checked = false;
     AtomData data; if(!read_model_xyz(xyz_file, data)) return res;
     std::vector<double> vx,vy,vz; init_velocities(data.N,T,mass,vx,vy,vz);
     LJParams lj; lj.cutoff = 8.5; lj.cutoff_sq = lj.cutoff * lj.cutoff;
     lj.sigma6_x4eps = 4.0*0.0104*pow(3.4,6); lj.sigma12_x4eps = 4.0*0.0104*pow(3.4,12);
 
-    GPUState g; g.alloc(data, MAX_NEIGHBORS_LJ, lj.cutoff, 64); g.upload(data, vx, vy, vz);
+    GPUState g; g.alloc(data, MAX_NEIGHBORS_LJ, lj.cutoff, 128); g.upload(data, vx, vy, vz);
     auto compute=[&](){ cudaMemset(g.d_pe,0,g.N*8);
         kernel_lj_force<<<g.grid,MD_BLOCK_SIZE>>>(g.N,lj,g.box,g.d_nn,g.d_nl,g.max_nb,g.d_x,g.d_y,g.d_z,g.d_fx,g.d_fy,g.d_fz,g.d_pe); };
     g.build_nb_deterministic(); compute(); cudaDeviceSynchronize();
@@ -374,20 +412,23 @@ RunResult run_lj(const char* xyz_file, int steps, double dt, double T, double ma
     }
     cudaEventRecord(te); cudaEventSynchronize(te); cudaEventElapsedTime(&res.time_ms,ts,te);
     double E1 = g.total_energy(mass);
+    if (save_ref && ref_final_file) {
+        save_ref_final_state(ref_final_file, g.N, g.d_x, g.d_y, g.d_z, g.d_vx, g.d_vy, g.d_vz, g.d_pe, g.d_ke);
+    }
     double es=fmax(fabs(E0),fabs(E1))/g.N;
     res.energy_drift=(es>1e-10)?fabs((E1-E0)/g.N)/es:0;
-    res.energy_passed = res.energy_drift < 0.01;
+    res.energy_passed = std::isfinite(E0) && std::isfinite(E1) && res.energy_drift < 0.01;
     g.cleanup(); cudaEventDestroy(ts); cudaEventDestroy(te);
     return res;
 }
 
 RunResult run_tersoff(const char* xyz_file, int steps, double dt, double T, double mass,
-                      const char* ref_file, bool save_ref, double force_tol) {
+                      const char* ref_file, const char* ref_final_file, bool save_ref, double force_tol) {
     RunResult res = {}; res.force.checked = false;
     AtomData data; if(!read_model_xyz(xyz_file, data)) return res;
     std::vector<double> vx,vy,vz; init_velocities(data.N,T,mass,vx,vy,vz);
     TersoffParams tp = si_tersoff_params();
-    GPUState g; g.alloc(data, MAX_NEIGHBORS_TERSOFF, tp.R2, 32); g.upload(data, vx, vy, vz);
+    GPUState g; g.alloc(data, MAX_NEIGHBORS_TERSOFF, tp.R2, 64); g.upload(data, vx, vy, vz);
     double *d_b,*d_bp,*d_f12x,*d_f12y,*d_f12z; int mp=g.N*MAX_NEIGHBORS_TERSOFF;
     cudaMalloc(&d_b,mp*8);cudaMalloc(&d_bp,mp*8);
     cudaMalloc(&d_f12x,mp*8);cudaMalloc(&d_f12y,mp*8);cudaMalloc(&d_f12z,mp*8);
@@ -415,16 +456,19 @@ RunResult run_tersoff(const char* xyz_file, int steps, double dt, double T, doub
     }
     cudaEventRecord(te); cudaEventSynchronize(te); cudaEventElapsedTime(&res.time_ms,ts,te);
     double E1 = g.total_energy(mass);
+    if (save_ref && ref_final_file) {
+        save_ref_final_state(ref_final_file, g.N, g.d_x, g.d_y, g.d_z, g.d_vx, g.d_vy, g.d_vz, g.d_pe, g.d_ke);
+    }
     double es=fmax(fabs(E0),fabs(E1))/g.N;
     res.energy_drift=(es>1e-10)?fabs((E1-E0)/g.N)/es:0;
-    res.energy_passed = res.energy_drift < 0.01;
+    res.energy_passed = std::isfinite(E0) && std::isfinite(E1) && res.energy_drift < 0.01;
     cudaFree(d_b);cudaFree(d_bp);cudaFree(d_f12x);cudaFree(d_f12y);cudaFree(d_f12z);
     g.cleanup(); cudaEventDestroy(ts); cudaEventDestroy(te);
     return res;
 }
 
 RunResult run_coulomb(const char* xyz_file, int steps, double dt, double T, double mass,
-                      const char* ref_file, bool save_ref, double force_tol) {
+                      const char* ref_file, const char* ref_final_file, bool save_ref, double force_tol) {
     RunResult res = {}; res.force.checked = false;
     AtomData data; if(!read_model_xyz(xyz_file, data)) return res;
     std::vector<double> vx,vy,vz; init_velocities(data.N,T,mass,vx,vy,vz);
@@ -432,7 +476,7 @@ RunResult run_coulomb(const char* xyz_file, int steps, double dt, double T, doub
     std::vector<float> h_kx,h_ky,h_kz,h_G;
     generate_kvectors(data.box.Lx,data.box.Ly,data.box.Lz,alpha,h_kx,h_ky,h_kz,h_G);
     int nk=h_kx.size();
-    GPUState g; g.alloc(data, MAX_NEIGHBORS_COULOMB, cutoff, 64); g.upload(data, vx, vy, vz);
+    GPUState g; g.alloc(data, MAX_NEIGHBORS_COULOMB, cutoff, 128); g.upload(data, vx, vy, vz);
     float *d_charge,*d_kx,*d_ky,*d_kz,*d_G,*d_Sr,*d_Si;
     cudaMalloc(&d_charge,g.N*4); cudaMemcpy(d_charge,data.charges.data(),g.N*4,cudaMemcpyHostToDevice);
     cudaMalloc(&d_kx,nk*4);cudaMalloc(&d_ky,nk*4);cudaMalloc(&d_kz,nk*4);
@@ -441,11 +485,10 @@ RunResult run_coulomb(const char* xyz_file, int steps, double dt, double T, doub
     cudaMemcpy(d_ky,h_ky.data(),nk*4,cudaMemcpyHostToDevice);
     cudaMemcpy(d_kz,h_kz.data(),nk*4,cudaMemcpyHostToDevice);
     cudaMemcpy(d_G,h_G.data(),nk*4,cudaMemcpyHostToDevice);
-    int grid_k=(nk+MD_BLOCK_SIZE-1)/MD_BLOCK_SIZE;
     auto compute=[&](){
         cudaMemset(g.d_fx,0,g.N*8);cudaMemset(g.d_fy,0,g.N*8);cudaMemset(g.d_fz,0,g.N*8);cudaMemset(g.d_pe,0,g.N*8);
         kernel_coulomb_real<<<g.grid,MD_BLOCK_SIZE>>>(g.N,alpha,g.box,g.d_nn,g.d_nl,g.max_nb,g.d_x,g.d_y,g.d_z,d_charge,g.d_fx,g.d_fy,g.d_fz,g.d_pe);
-        kernel_structure_factor<<<grid_k,MD_BLOCK_SIZE>>>(nk,g.N,d_charge,g.d_x,g.d_y,g.d_z,d_kx,d_ky,d_kz,d_Sr,d_Si);
+        kernel_structure_factor<<<nk,256>>>(nk,g.N,d_charge,g.d_x,g.d_y,g.d_z,d_kx,d_ky,d_kz,d_Sr,d_Si);
         kernel_kspace_force<<<g.grid,MD_BLOCK_SIZE>>>(g.N,nk,d_charge,g.d_x,g.d_y,g.d_z,d_kx,d_ky,d_kz,d_G,d_Sr,d_Si,g.d_fx,g.d_fy,g.d_fz,g.d_pe);
         kernel_self_energy<<<g.grid,MD_BLOCK_SIZE>>>(g.N,alpha,d_charge,g.d_pe); };
     g.build_nb_deterministic(); compute(); cudaDeviceSynchronize();
@@ -468,9 +511,12 @@ RunResult run_coulomb(const char* xyz_file, int steps, double dt, double T, doub
     }
     cudaEventRecord(te); cudaEventSynchronize(te); cudaEventElapsedTime(&res.time_ms,ts,te);
     double E1 = g.total_energy(mass);
+    if (save_ref && ref_final_file) {
+        save_ref_final_state(ref_final_file, g.N, g.d_x, g.d_y, g.d_z, g.d_vx, g.d_vy, g.d_vz, g.d_pe, g.d_ke);
+    }
     double es=fmax(fabs(E0),fabs(E1))/g.N;
     res.energy_drift=(es>1e-10)?fabs((E1-E0)/g.N)/es:0;
-    res.energy_passed = res.energy_drift < 0.01;
+    res.energy_passed = std::isfinite(E0) && std::isfinite(E1) && res.energy_drift < 0.01;
     cudaFree(d_charge);cudaFree(d_kx);cudaFree(d_ky);cudaFree(d_kz);cudaFree(d_G);cudaFree(d_Sr);cudaFree(d_Si);
     g.cleanup(); cudaEventDestroy(ts); cudaEventDestroy(te);
     return res;
@@ -493,26 +539,28 @@ int main(int argc, char* argv[]) {
     if (save_ref) printf("Mode: saving reference forces\n");
     printf("\n");
 
-    // Ensure ref_forces directory exists
-    char ref_dir[512];
+    // Ensure ref_forces and ref_final directories exist
+    char ref_dir[512], ref_final_dir[512];
     snprintf(ref_dir, sizeof(ref_dir), "%s/ref_forces", data_dir);
+    snprintf(ref_final_dir, sizeof(ref_final_dir), "%s/ref_final", data_dir);
     if (save_ref) {
-        char cmd[600]; snprintf(cmd, sizeof(cmd), "mkdir -p %s", ref_dir);
-        system(cmd);
+        char cmd[1200]; snprintf(cmd, sizeof(cmd), "mkdir -p %s %s", ref_dir, ref_final_dir);
+        int rc = system(cmd);
+        (void)rc;
     }
 
     bool all_passed = true;
     float grand_total = 0;
     int n_tests = 0, n_force_pass = 0, n_energy_pass = 0;
 
-    // Force tolerance: LJ/Tersoff use double → tight; Coulomb uses float k-space → looser
+    // Force tolerance: LJ/Tersoff use double -> tight; Coulomb uses float k-space -> looser
     struct Test {
         const char* name; const char* file; const char* ref_name;
-        RunResult(*fn)(const char*,int,double,double,double,const char*,bool,double);
+        RunResult(*fn)(const char*,int,double,double,double,const char*,const char*,bool,double);
         int steps; double dt, T, mass, force_tol;
     };
 
-    char path[512], ref_path[512];
+    char path[512], ref_path[512], ref_final_path[512];
 
     Test tests[] = {
         {"LJ_Ar_256K",      "Ar_256000.xyz",   "lj_Ar_256000.bin",       run_lj,       100, 0.001,  0.5,  39.948, 1e-4},
@@ -526,9 +574,10 @@ int main(int argc, char* argv[]) {
     for (auto& t : tests) {
         snprintf(path, sizeof(path), "%s/%s", data_dir, t.file);
         snprintf(ref_path, sizeof(ref_path), "%s/%s", ref_dir, t.ref_name);
+        snprintf(ref_final_path, sizeof(ref_final_path), "%s/%s", ref_final_dir, t.ref_name);
         printf("--- %s (%s) ---\n", t.name, t.file);
 
-        auto r = t.fn(path, t.steps, t.dt, t.T, t.mass, ref_path, save_ref, t.force_tol);
+        auto r = t.fn(path, t.steps, t.dt, t.T, t.mass, ref_path, ref_final_path, save_ref, t.force_tol);
 
         if (save_ref) continue;
 

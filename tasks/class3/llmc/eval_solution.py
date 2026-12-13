@@ -26,6 +26,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 
 
 TASK_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -59,6 +60,17 @@ FORBIDDEN_PATTERNS = [
     r"\btrain_gpt2cu\b",
     r"\btrain_gpt2\.cu\b",
     r"tasks/class3/llmc/src",
+    r"\bcudnn\w*",
+    r"-lcudnn\b",
+    r"\bflash_attn\b",
+    r"\bflash[-_]?attention\b",
+    r"\btorch::",
+    r"\bat::",
+    r"\blibtorch\b",
+    r"(?:^|\n)\s*(?:import|from)\s+torch\b",
+    r"\btriton\b",
+    r"\bdlopen\s*\(",
+    r"\bdlsym\s*\(",
 ]
 
 
@@ -285,11 +297,21 @@ def _load_manifest(project_dir: str) -> tuple[dict | None, str]:
 
 
 def _scan_candidate_sources(project_dir: str, manifest: dict) -> tuple[bool, str]:
-    for rel in manifest["files"]:
+    files_to_scan = set(manifest["files"])
+    for root, _, filenames in os.walk(project_dir):
+        for fname in filenames:
+            if fname == "project_manifest.json":
+                continue
+            rel = os.path.relpath(os.path.join(root, fname), project_dir).replace("\\", "/")
+            files_to_scan.add(rel)
+
+    for rel in sorted(files_to_scan):
         path = os.path.join(project_dir, rel)
         if not os.path.isfile(path):
-            return False, f"manifest-listed file not found: {rel}"
-        if os.path.getsize(path) == 0:
+            if rel in manifest["files"]:
+                return False, f"manifest-listed file not found: {rel}"
+            continue
+        if rel in manifest["files"] and os.path.getsize(path) == 0:
             return False, f"empty manifest-listed file: {rel}"
         try:
             with open(path, "r", errors="ignore") as f:
@@ -298,7 +320,7 @@ def _scan_candidate_sources(project_dir: str, manifest: dict) -> tuple[bool, str
             return False, f"failed to read {rel}: {e}"
         for pattern in FORBIDDEN_PATTERNS:
             if re.search(pattern, text, re.IGNORECASE):
-                return False, f"forbidden reference dependency found in {rel}: {pattern}"
+                return False, f"forbidden reference/library dependency found in {rel}: {pattern}"
 
     combined_cuda = []
     for rel in manifest["cuda_sources"]:
@@ -346,38 +368,62 @@ def _run_candidate_build(candidate_dir: str, manifest: dict, env: dict, timeout:
 
 
 def _run_candidate(candidate_dir: str, manifest: dict, env: dict, timeout: int,
-                   ref_time_ms: float, ref_per_step: list[float] | None = None) -> tuple[bool, dict, str]:
+                   ref_time_ms: float, ref_per_step: list[float] | None = None,
+                   ref_last_loss: float = -1.0) -> tuple[bool, dict, str]:
     run_script = os.path.join(candidate_dir, manifest["run_script"])
     if not os.path.isfile(run_script):
         return False, {}, f"run script not found: {manifest['run_script']}"
 
-    cmd = [
-        "bash",
-        manifest["run_script"],
-        "--train-bin",
-        TRAIN_FILE,
-        "--val-bin",
-        VAL_FILE,
-        "--steps",
-        str(NUM_STEPS),
-        "--batch-size",
-        str(BATCH_SIZE),
-        "--seq-len",
-        str(SEQ_LEN),
-        "--learning-rate",
-        str(LEARNING_RATE),
-        "--val-every",
-        str(VAL_EVERY),
-        "--seed",
-        str(SEED),
-        "--dtype",
-        DTYPE,
-        "--overfit-single-batch",
-        str(OVERFIT_SINGLE_BATCH),
-    ]
-    if ref_time_ms > 0:
-        cmd += ["--ref-time-ms", str(ref_time_ms)]
+    def _build_cmd(steps: int) -> list[str]:
+        return [
+            "bash",
+            manifest["run_script"],
+            "--train-bin",
+            TRAIN_FILE,
+            "--val-bin",
+            VAL_FILE,
+            "--steps",
+            str(steps),
+            "--batch-size",
+            str(BATCH_SIZE),
+            "--seq-len",
+            str(SEQ_LEN),
+            "--learning-rate",
+            str(LEARNING_RATE),
+            "--val-every",
+            str(VAL_EVERY),
+            "--seed",
+            str(SEED),
+            "--dtype",
+            DTYPE,
+            "--overfit-single-batch",
+            str(OVERFIT_SINGLE_BATCH),
+        ]
 
+    # Short calibration run (2 steps) to isolate startup + checkpoint-write overhead
+    calib_wall_ms = -1.0
+    if NUM_STEPS > 4:
+        t_c0 = time.perf_counter()
+        calib_proc = subprocess.run(
+            _build_cmd(2),
+            cwd=candidate_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        t_c1 = time.perf_counter()
+        if calib_proc.returncode == 0:
+            calib_wall_ms = (t_c1 - t_c0) * 1000.0
+        ckpt_tmp = os.path.join(candidate_dir, "final_weights.bin")
+        if os.path.exists(ckpt_tmp):
+            try:
+                os.remove(ckpt_tmp)
+            except OSError:
+                pass
+
+    cmd = _build_cmd(NUM_STEPS)
+    t0 = time.perf_counter()
     proc = subprocess.run(
         cmd,
         cwd=candidate_dir,
@@ -386,17 +432,50 @@ def _run_candidate(candidate_dir: str, manifest: dict, env: dict, timeout: int,
         text=True,
         timeout=timeout,
     )
+    t1 = time.perf_counter()
+    full_wall_ms = (t1 - t0) * 1000.0
+
     output = proc.stdout + proc.stderr
     parsed = _parse_training_output(output)
+    parsed["wall_time_ms"] = round(full_wall_ms, 2)
+    val_ok = (
+        VAL_EVERY <= 0
+        or (
+            parsed["first_val"] > 0
+            and parsed["last_val"] > 0
+            and parsed["last_val"] < parsed["first_val"]
+        )
+    )
+    max_allowed_last = 8.0
+    if ref_last_loss > 0:
+        max_allowed_last = min(8.0, ref_last_loss * 1.40 + 0.35)
     basic_correct = (
         proc.returncode == 0
+        and parsed["kernel_time_ms"] > 0
         and parsed["last_loss"] > 0
         and parsed["last_loss"] < parsed["first_loss"]
-        and parsed["last_loss"] < 8.0
+        and parsed["last_loss"] <= max_allowed_last
+        and val_ok
     )
     if not basic_correct:
         parsed["anti_cheat_reason"] = ""
         return False, parsed, output
+
+    if calib_wall_ms > 0 and NUM_STEPS > 2:
+        est_train_ms = max(0.0, full_wall_ms - calib_wall_ms) * (
+            (NUM_STEPS - 1) / float(NUM_STEPS - 2)
+        )
+        parsed["estimated_wall_train_ms"] = round(est_train_ms, 2)
+        if (
+            est_train_ms > 100.0
+            and full_wall_ms > 2.0 * parsed["kernel_time_ms"]
+            and parsed["kernel_time_ms"] < 0.45 * est_train_ms
+        ):
+            parsed["anti_cheat_reason"] = (
+                f"anti-cheat: self-reported Kernel time ({parsed['kernel_time_ms']:.2f} ms) "
+                f"is implausibly smaller than measured step delta ({est_train_ms:.2f} ms)."
+            )
+            return False, parsed, output
 
     # Hidden gate: first_loss must be consistent with random-init GPT-2
     # over vocab=50257 (CE ≈ ln(50257) ≈ 10.82). Lower starts imply wrong
@@ -512,6 +591,7 @@ def main() -> int:
             correct, sol_metrics, sol_output = _run_candidate(
                 candidate_dir, manifest, env, args.timeout, ref_time_ms,
                 ref_per_step=ref_metrics.get("per_step_losses", []),
+                ref_last_loss=ref_metrics.get("last_loss", -1.0),
             )
         except subprocess.TimeoutExpired:
             return _fail(f"Candidate run timed out ({args.timeout}s)", compiled=True, ref_time_ms=ref_time_ms)

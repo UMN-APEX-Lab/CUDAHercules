@@ -11,6 +11,7 @@ import re
 import torch
 
 from .backend_base import resolve_backend
+from .prompt_builder import PYTHON_INTEGRATION_TASKS, PYTORCH_EXTENSION_TASKS
 from .result import TaskResult, TaskStatus
 from .static_checker import validate_cuda_solution
 from .task_schema import TaskConfig, load_task_config
@@ -169,20 +170,47 @@ def run_task(
             return result
 
     # Static anti-cheat check, so every entry point (including
-    # `cuda-hercules run` / `run-all`) enforces the task's rules.
-    if config.runner.backend in _GATED_BACKENDS and os.path.isfile(solution_path):
-        with open(solution_path, errors="replace") as f:
+    # `cuda-hercules run` / `run-all`) enforces the task's rules across all classes.
+    if config.task_id not in PYTHON_INTEGRATION_TASKS and os.path.exists(solution_path):
+        code_to_check = None
+        if os.path.isfile(solution_path) and os.path.splitext(solution_path)[1] in {
+            ".cu", ".cuh", ".h", ".hpp", ".cpp", ".cc", ".cxx", ""
+        }:
+            with open(solution_path, errors="replace") as f:
+                code_to_check = f.read()
+        elif os.path.isdir(solution_path):
+            cuda_parts = []
+            for dirpath, _, filenames in os.walk(solution_path):
+                for fname in sorted(filenames):
+                    if os.path.splitext(fname)[1] in {".cu", ".cuh"}:
+                        with open(os.path.join(dirpath, fname), errors="replace") as f:
+                            cuda_parts.append(f.read())
+            if cuda_parts:
+                code_to_check = "\n\n".join(cuda_parts)
+
+        if code_to_check is not None:
+            allow_torch = (
+                config.task_id in PYTORCH_EXTENSION_TASKS
+                or config.task_id == "class4/flash_attn4_fwd"
+            )
+            allow_cublas = config.runner.backend == "class3_app" and any(
+                tag in config.task_id for tag in ("/llmc/", "/mgg_gcn/")
+            )
+            require_launch = "/cuszp/" not in config.task_id
             check = validate_cuda_solution(
-                f.read(),
+                code_to_check,
                 blocked_patterns=config.anti_cheat.blocked_patterns or [],
                 required_patterns=config.anti_cheat.required_patterns or [],
+                allow_torch_cpp_api=allow_torch,
+                allow_cublas=allow_cublas,
+                require_kernel_launch=require_launch,
             )
-        if not check.valid:
-            result.status = TaskStatus.FAIL
-            result.error_msg = "Static check failed: " + "; ".join(check.errors)
-            if verbose:
-                print(f"[{config.task_id}] {result.error_msg[:200]}")
-            return result
+            if not check.valid:
+                result.status = TaskStatus.FAIL
+                result.error_msg = "Static check failed: " + "; ".join(check.errors)
+                if verbose:
+                    print(f"[{config.task_id}] {result.error_msg[:200]}")
+                return result
 
     backend = resolve_backend(config.runner.backend)
 

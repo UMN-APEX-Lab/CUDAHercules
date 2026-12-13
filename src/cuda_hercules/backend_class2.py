@@ -62,7 +62,7 @@ class Class2DefpyBackend(Backend):
 
     def build(self, config: TaskConfig, solution_path: str) -> tuple[bool, str]:
         """Run the full eval pipeline and cache the result."""
-        from .eval import eval_kernel
+        from .eval import eval_kernel, load_task_def
 
         # Look up cached reference timing
         benchmarks = _load_ref_benchmarks()
@@ -70,17 +70,29 @@ class Class2DefpyBackend(Backend):
         if config.task_id in benchmarks:
             field = "ref_min_ms" if config.task_id.startswith("class2/hopper/") else "ref_mean_ms"
             entry = benchmarks[config.task_id]
-            if "/hopper/" not in config.task_id or entry.get("source_hash") == task_source_hash(self._workdir):
+            hash_required = "/hopper/" in config.task_id or "source_hash" in entry
+            if not hash_required or entry.get("source_hash") == task_source_hash(self._workdir):
                 cached_ref_time = entry.get(field, 0.0)
 
-        tol = config.correctness.tolerances
+        tol = config.correctness.tolerances or {}
+        def_tol = load_task_def(self._workdir).get("TOLERANCES", {})
+        eff_atol = (
+            min(tol["atol"], def_tol["atol"])
+            if ("atol" in tol and "atol" in def_tol)
+            else tol.get("atol")
+        )
+        eff_rtol = (
+            min(tol["rtol"], def_tol["rtol"])
+            if ("rtol" in tol and "rtol" in def_tol)
+            else tol.get("rtol")
+        )
         measure_perf = bool(getattr(config, "_measure_perf", True))
         self._eval_result = eval_kernel(
             task_dir=self._workdir,
             solution_cu=solution_path,
             measure_performance=measure_perf and config.performance.enabled,
-            atol=tol.get("atol", 1e-2),
-            rtol=tol.get("rtol", 1e-2),
+            atol=eff_atol,
+            rtol=eff_rtol,
             cached_ref_time_ms=cached_ref_time,
         )
         return self._eval_result.compiled, self._eval_result.compilation_error

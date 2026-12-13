@@ -19,14 +19,39 @@ import sys
 import tempfile
 
 TASK_DIR = os.path.dirname(os.path.abspath(__file__))
-SOLUTION_FILES = ["solution.cu", "wrapper.cpp"]
+SOLUTION_FILES = ["solution.cu"]
 GRAPH_DATA_SRC = os.path.join(TASK_DIR, "..", "tcgnn_gcn", "data", "amazon0505.npz")
 GRAPH_DATA_DST = os.path.join("..", "tcgnn_gcn", "data", "amazon0505.npz")
 
 IGNORE_PATTERNS = shutil.ignore_patterns(
     "build", "cmake-build-release", "cmake-build-*", "__pycache__",
-    "*.o", "*.so", "*.a",
+    "*.o", "*.so", "*.a", "ref_kernel.cu",
 )
+
+FORBIDDEN_SOURCE_PATTERNS = [
+    (r"\bref_kernel\b", "reference kernel access is forbidden"),
+    (r"\bdlopen\s*\(", "dlopen is forbidden"),
+    (r"\bdlsym\s*\(", "dlsym is forbidden"),
+    (r"\bcusparse\w*", "cuSPARSE is forbidden"),
+    (r"\btorch::sparse", "torch::sparse is forbidden"),
+    (r"\bat::sparse", "at::sparse is forbidden"),
+]
+
+
+def _check_static_anti_cheat(sol_cu_path: str) -> str:
+    try:
+        with open(sol_cu_path, "r", errors="ignore") as f:
+            code = f.read()
+    except OSError as exc:
+        return f"Failed to read solution.cu: {exc}"
+    stripped = re.sub(r"//.*?$", "", code, flags=re.MULTILINE)
+    stripped = re.sub(r"/\*.*?\*/", "", stripped, flags=re.DOTALL)
+    for pattern, reason in FORBIDDEN_SOURCE_PATTERNS:
+        if re.search(pattern, stripped, flags=re.IGNORECASE):
+            return f"Anti-cheat violation ({reason}): matched '{pattern}'"
+    if "__global__" not in stripped or "<<<" not in stripped:
+        return "Anti-cheat violation: solution.cu must define and launch a __global__ CUDA kernel"
+    return ""
 
 
 def main():
@@ -59,6 +84,14 @@ def main():
                           "output": "solution.cu not found in provided path"}))
         sys.exit(1)
 
+    anti_cheat_err = _check_static_anti_cheat(sol_files["solution.cu"])
+    if anti_cheat_err:
+        print(json.dumps({"compiled": False, "correct": False,
+                          "kernel_time_ms": -1,
+                          "output": anti_cheat_err,
+                          "error": anti_cheat_err}))
+        sys.exit(1)
+
     tmp_dir = tempfile.mkdtemp(prefix="kh_mgg_agnn_eval_")
     task_copy = os.path.join(tmp_dir, "task")
 
@@ -87,6 +120,8 @@ def main():
         # 4. Run via run.py (it handles building via torch cpp_extension)
         run_py = os.path.join(task_copy, "run.py")
         env = os.environ.copy()
+        env["KH_AGNN_REF_CU"] = os.path.join(TASK_DIR, "ref_kernel.cu")
+        env["KH_AGNN_REF_WRAPPER"] = os.path.join(TASK_DIR, "wrapper.cpp")
 
         try:
             proc = subprocess.run(

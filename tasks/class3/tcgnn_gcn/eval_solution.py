@@ -19,11 +19,22 @@ import sys
 import tempfile
 
 TASK_DIR = os.path.dirname(os.path.abspath(__file__))
-SOLUTION_FILES = ["solution.cu", "wrapper.cpp"]
+SOLUTION_FILES = ["solution.cu"]
+
+FORBIDDEN_PATTERNS = [
+    r"#include\s*[<\"].*ref_kernel",
+    r"\bdlopen\s*\(",
+    r"\bdlsym\s*\(",
+    r"\bcusparse[A-Z]\w*\s*\(",
+    r"#include\s*[<\"]cusparse",
+    r"\btorch::sparse",
+    r"\bat::sparse",
+    r"\bspmm_forward_cuda_ref\b",
+]
 
 IGNORE_PATTERNS = shutil.ignore_patterns(
     "build", "cmake-build-release", "cmake-build-*", "__pycache__",
-    "*.o", "*.so", "*.a",
+    "*.o", "*.so", "*.a", "ref_kernel.cu",
 )
 
 
@@ -68,11 +79,25 @@ def main():
                           "output": "solution.cu not found in provided path"}))
         sys.exit(1)
 
+    with open(sol_files["solution.cu"], "r", errors="replace") as fh:
+        sol_src = fh.read()
+    for pat in FORBIDDEN_PATTERNS:
+        if re.search(pat, sol_src):
+            msg = f"Static anti-cheat rejected solution.cu (matched forbidden pattern: {pat})"
+            print(json.dumps({"compiled": False, "correct": False,
+                              "kernel_time_ms": -1, "output": msg, "error": msg}))
+            sys.exit(1)
+    if not re.search(r"\b__global__\b", sol_src) or not re.search(r"<<<.*>>>|cudaLaunchKernel", sol_src):
+        msg = "Static anti-cheat rejected solution.cu (missing __global__ kernel or launch)"
+        print(json.dumps({"compiled": False, "correct": False,
+                          "kernel_time_ms": -1, "output": msg, "error": msg}))
+        sys.exit(1)
+
     tmp_dir = tempfile.mkdtemp(prefix="kh_tcgnn_eval_")
     task_copy = os.path.join(tmp_dir, "task")
 
     try:
-        # 1. Copy task directory
+        # 1. Copy task directory (excluding ref_kernel.cu from candidate workspace)
         shutil.copytree(TASK_DIR, task_copy, ignore=IGNORE_PATTERNS)
 
         # 2. Replace solution file(s)
@@ -80,9 +105,11 @@ def main():
             dst = os.path.join(task_copy, fname)
             shutil.copy2(src_path, dst)
 
-        # 3. Run via run.py (it handles building via torch cpp_extension)
+        # 3. Run via run.py (pass authoritative reference path via env)
         run_py = os.path.join(task_copy, "run.py")
         env = os.environ.copy()
+        env["KH_TCGNN_REF_CU"] = os.path.join(TASK_DIR, "ref_kernel.cu")
+        env["KH_TCGNN_REF_WRAPPER"] = os.path.join(TASK_DIR, "wrapper.cpp")
 
         try:
             proc = subprocess.run(

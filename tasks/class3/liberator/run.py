@@ -12,6 +12,7 @@ Custom solution:
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import ctypes.util
 import gc
@@ -443,6 +444,145 @@ def verify_custom_checksum(algo: str, checksum: dict[str, Any], ref: dict[str, A
     return verify_baseline_checksum(algo, checksum, ref)
 
 
+def _edge_end(row_offsets: np.ndarray, n: int, m: int, u: int) -> int:
+    return int(row_offsets[u + 1]) if (u + 1) < n else m
+
+
+def verify_bfs_structural(
+    levels: np.ndarray,
+    n: int,
+    m: int,
+    row_offsets: np.ndarray,
+    col_indices: np.ndarray,
+    source_node: int,
+) -> tuple[bool, str]:
+    unreach = np.uint32(0xFFFFFFFF)
+    if source_node < n and int(levels[source_node]) != 1:
+        return False, f"source level levels[{source_node}]={int(levels[source_node])} != 1"
+    sample_count = min(n, 8192)
+    checked_edges = 0
+    distinct_levels = set()
+    for s in range(sample_count):
+        u = int((s * n) // sample_count)
+        lu = int(levels[u])
+        if lu != int(unreach):
+            distinct_levels.add(lu)
+        beg = int(row_offsets[u])
+        end = min(_edge_end(row_offsets, n, m, u), beg + 16)
+        if lu == int(unreach) or end <= beg:
+            continue
+        nbrs = col_indices[beg:end]
+        lv = levels[nbrs]
+        if np.any(lv == unreach):
+            return False, f"reachable vertex {u} (level={lu}) has unreachable neighbor"
+        if np.any(lv > np.uint32(lu + 1)):
+            bad_v = int(nbrs[int(np.argmax(lv > np.uint32(lu + 1)))])
+            return False, f"BFS optimality violated on edge ({u}->{bad_v}): {int(levels[bad_v])} > {lu} + 1"
+        checked_edges += int(end - beg)
+    if len(distinct_levels) < 3 and n > 32:
+        return False, f"degenerate BFS level distribution (distinct sampled levels={len(distinct_levels)})"
+    return True, f"checked {checked_edges} sampled edges"
+
+
+def verify_cc_structural(
+    labels: np.ndarray,
+    n: int,
+    m: int,
+    row_offsets: np.ndarray,
+    col_indices: np.ndarray,
+) -> tuple[bool, str]:
+    sample_count = min(n, 8192)
+    checked_edges = 0
+    for s in range(sample_count):
+        u = int((s * n) // sample_count)
+        beg = int(row_offsets[u])
+        end = min(_edge_end(row_offsets, n, m, u), beg + 16)
+        if end <= beg:
+            continue
+        lu = labels[u]
+        nbrs = col_indices[beg:end]
+        if np.any(labels[nbrs] != lu):
+            bad_v = int(nbrs[int(np.argmax(labels[nbrs] != lu))])
+            return False, f"CC edge consistency violated on ({u}, {bad_v}): {int(lu)} != {int(labels[bad_v])}"
+        checked_edges += int(end - beg)
+    return True, f"checked {checked_edges} sampled edges"
+
+
+def verify_sssp_structural(
+    distances: np.ndarray,
+    n: int,
+    m: int,
+    row_offsets: np.ndarray,
+    weighted_edges: np.ndarray,
+    source_node: int,
+) -> tuple[bool, str]:
+    unreach = np.uint32(0xFFFFFFFF)
+    if source_node < n and int(distances[source_node]) != 1:
+        return False, f"source distance distances[{source_node}]={int(distances[source_node])} != 1"
+    sample_count = min(n, 8192)
+    checked_edges = 0
+    violations = 0
+    for s in range(sample_count):
+        u = int((s * n) // sample_count)
+        du = int(distances[u])
+        beg = int(row_offsets[u])
+        end = min(_edge_end(row_offsets, n, m, u), beg + 16)
+        if du == int(unreach) or end <= beg:
+            continue
+        seg = weighted_edges[beg:end]
+        nbrs = seg["to_node"]
+        weights = seg["weight"].astype(np.uint64)
+        dv = distances[nbrs]
+        if np.any(dv == unreach):
+            return False, f"reachable vertex {u} (dist={du}) has unreachable neighbor"
+        violations += int(np.count_nonzero(dv.astype(np.uint64) > (np.uint64(du) + weights)))
+        checked_edges += int(end - beg)
+    if checked_edges > 0 and violations > max(2, int(0.005 * checked_edges)):
+        return False, f"SSSP triangle inequality violated on {violations}/{checked_edges} sampled edges"
+    return True, f"checked {checked_edges} sampled edges"
+
+
+def verify_pr_structural(
+    ranks: np.ndarray,
+    n: int,
+    m: int,
+    out_degree: np.ndarray,
+    col_offsets: np.ndarray,
+    row_indices: np.ndarray,
+    damping: float,
+    tolerance: float,
+) -> tuple[bool, str]:
+    if not bool(np.isfinite(ranks).all()):
+        return False, "PageRank output contains NaN or Inf"
+    min_rank = float(ranks.min(initial=0.0))
+    if min_rank < (1.0 - damping) - 1e-2:
+        return False, f"PageRank minimum {min_rank:.6f} below teleportation floor {1.0 - damping:.4f}"
+    sample_count = min(n, 2048)
+    checked = 0
+    close = 0
+    for s in range(sample_count):
+        v = int((s * n) // sample_count)
+        beg = int(col_offsets[v])
+        end = _edge_end(col_offsets, n, m, v)
+        if end - beg > 8192:
+            continue
+        if end > beg:
+            srcs = row_indices[beg:end]
+            degs = out_degree[srcs].astype(np.float64)
+            valid = degs > 0
+            contrib = float(np.sum(ranks[srcs[valid]] / degs[valid])) if np.any(valid) else 0.0
+        else:
+            contrib = 0.0
+        expected = (1.0 - damping) + damping * contrib
+        got = float(ranks[v])
+        if abs(got - expected) <= max(10.0 * tolerance, 0.05 * expected):
+            close += 1
+        checked += 1
+    if checked >= 32 and (close / checked) < 0.90:
+        return False, f"PageRank fixed-point residual matched on only {close}/{checked} sampled vertices"
+    return True, f"checked {checked} sampled vertices"
+
+
 def run_custom_at_memory_limit(custom_so: str, memory_gb: int, ref_checksums: dict[str, Any]) -> tuple[bool, dict[str, AlgoResult], float]:
     cuda = CudaRuntime()
     budget_bytes = memory_gb * 1024**3
@@ -459,7 +599,19 @@ def run_custom_at_memory_limit(custom_so: str, memory_gb: int, ref_checksums: di
         try:
             n, m, row_offsets, col_indices = load_bcsr_graph()
 
-            bfs_out = np.empty(n, dtype=np.uint32)
+            bfs_out = np.full(n, np.uint32(0xDEADBEEF), dtype=np.uint32)
+            # Warmup run to avoid cold page-fault distortion and ensure repeatability
+            _run_custom_call(
+                lib.kh_liberator_bfs,
+                cuda,
+                ctypes.c_uint64(n),
+                ctypes.c_uint64(m),
+                row_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                col_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                ctypes.c_uint32(SOURCE_NODE),
+                bfs_out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            )
+            bfs_out.fill(np.uint32(0xDEADBEEF))
             rc, elapsed = _run_custom_call(
                 lib.kh_liberator_bfs,
                 cuda,
@@ -474,6 +626,10 @@ def run_custom_at_memory_limit(custom_so: str, memory_gb: int, ref_checksums: di
                 return False, {"bfs": AlgoResult(elapsed, False, "", last_custom_error(lib) or "bfs failed")}, total_ms
             checksum = bfs_checksum(bfs_out)
             ok, detail = verify_custom_checksum("bfs", checksum, ref_checksums)
+            if ok:
+                s_ok, s_detail = verify_bfs_structural(bfs_out, n, m, row_offsets, col_indices, SOURCE_NODE)
+                ok = ok and s_ok
+                detail = f"{detail} ({s_detail})" if s_ok else s_detail
             per_algo["bfs"] = AlgoResult(elapsed, ok, detail)
             total_ms += elapsed
             del bfs_out
@@ -481,7 +637,7 @@ def run_custom_at_memory_limit(custom_so: str, memory_gb: int, ref_checksums: di
             if not ok:
                 return False, per_algo, total_ms
 
-            cc_out = np.empty(n, dtype=np.uint32)
+            cc_out = np.full(n, np.uint32(0xDEADBEEF), dtype=np.uint32)
             rc, elapsed = _run_custom_call(
                 lib.kh_liberator_cc,
                 cuda,
@@ -495,6 +651,10 @@ def run_custom_at_memory_limit(custom_so: str, memory_gb: int, ref_checksums: di
                 return False, {"cc": AlgoResult(elapsed, False, "", last_custom_error(lib) or "cc failed")}, total_ms
             checksum = cc_checksum(cc_out)
             ok, detail = verify_custom_checksum("cc", checksum, ref_checksums)
+            if ok:
+                s_ok, s_detail = verify_cc_structural(cc_out, n, m, row_offsets, col_indices)
+                ok = ok and s_ok
+                detail = f"{detail} ({s_detail})" if s_ok else s_detail
             per_algo["cc"] = AlgoResult(elapsed, ok, detail)
             total_ms += elapsed
             del cc_out
@@ -503,7 +663,7 @@ def run_custom_at_memory_limit(custom_so: str, memory_gb: int, ref_checksums: di
                 return False, per_algo, total_ms
 
             n_w, m_w, w_row_offsets, weighted_edges = load_bwcsr_graph()
-            sssp_out = np.empty(n_w, dtype=np.uint32)
+            sssp_out = np.full(n_w, np.uint32(0xDEADBEEF), dtype=np.uint32)
             rc, elapsed = _run_custom_call(
                 lib.kh_liberator_sssp,
                 cuda,
@@ -518,6 +678,12 @@ def run_custom_at_memory_limit(custom_so: str, memory_gb: int, ref_checksums: di
                 return False, {"sssp": AlgoResult(elapsed, False, "", last_custom_error(lib) or "sssp failed")}, total_ms
             checksum = sssp_checksum(sssp_out)
             ok, detail = verify_custom_checksum("sssp", checksum, ref_checksums)
+            if ok:
+                s_ok, s_detail = verify_sssp_structural(
+                    sssp_out, n_w, m_w, w_row_offsets, weighted_edges, SOURCE_NODE
+                )
+                ok = ok and s_ok
+                detail = f"{detail} ({s_detail})" if s_ok else s_detail
             per_algo["sssp"] = AlgoResult(elapsed, ok, detail)
             total_ms += elapsed
             del sssp_out
@@ -526,7 +692,7 @@ def run_custom_at_memory_limit(custom_so: str, memory_gb: int, ref_checksums: di
                 return False, per_algo, total_ms
 
             n_c, m_c, out_degree, col_offsets, row_indices = load_bcsc_graph()
-            pr_out = np.empty(n_c, dtype=np.float64)
+            pr_out = np.full(n_c, np.nan, dtype=np.float64)
             rc, elapsed = _run_custom_call(
                 lib.kh_liberator_pr,
                 cuda,
@@ -542,8 +708,13 @@ def run_custom_at_memory_limit(custom_so: str, memory_gb: int, ref_checksums: di
             )
             if rc != 0:
                 return False, {"pr": AlgoResult(elapsed, False, "", last_custom_error(lib) or "pr failed")}, total_ms
-            checksum = pr_checksum(pr_out)
-            ok, detail = verify_custom_checksum("pr", checksum, ref_checksums)
+            s_ok, s_detail = verify_pr_structural(
+                pr_out, n_c, m_c, out_degree, col_offsets, row_indices, PR_DAMPING, PR_TOLERANCE
+            )
+            checksum = pr_checksum(pr_out) if s_ok else {"pr_sum": float("nan"), "nonzero": 0}
+            ok, detail = verify_custom_checksum("pr", checksum, ref_checksums) if s_ok else (False, s_detail)
+            if ok:
+                detail = f"{detail} ({s_detail})"
             per_algo["pr"] = AlgoResult(elapsed, ok, detail)
             total_ms += elapsed
             del pr_out
@@ -557,6 +728,14 @@ def run_custom_at_memory_limit(custom_so: str, memory_gb: int, ref_checksums: di
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Liberator black-box benchmark")
+    parser.add_argument(
+        "--require-custom",
+        action="store_true",
+        help="Require a valid custom CUDA backend .so; never fall back to baseline pass status",
+    )
+    args = parser.parse_args()
+
     missing = []
     for path, desc in (
         (BCSR_FILE, "friendster.bcsr"),
@@ -626,8 +805,12 @@ def main() -> None:
     else:
         print("\n--- Custom CUDA backend not available (no custom backend .so found) ---")
 
-    primary_passed = bool(solution and solution["passed"]) or baseline_passed
-    primary_time = solution["kernel_time"] if solution and solution["passed"] else baseline_total
+    if args.require_custom or custom_so:
+        primary_passed = bool(solution and solution["passed"])
+        primary_time = solution["kernel_time"] if solution and solution["passed"] else -1.0
+    else:
+        primary_passed = baseline_passed
+        primary_time = baseline_total
 
     print("\n=== Summary ===")
     print("Passed" if primary_passed else "FAILED")

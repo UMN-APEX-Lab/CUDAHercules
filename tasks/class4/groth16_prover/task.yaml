@@ -38,6 +38,7 @@ performance:
   enabled: true
   parser:
     kernel_time_ms_regex: Kernel time:\s*([0-9.]+)\s*ms
+    baseline_time_ms_regex: Reference time:\s*([0-9.]+)\s*ms
   metric: total_time
   baseline: Icicle Groth16 (GPU backend)
 source:
@@ -47,7 +48,13 @@ source:
   commit: ''
   license: ''
 anti_cheat:
-  blocked_patterns: []
+  blocked_patterns:
+  - '#include\s*[<"].*icicle/(?:ntt|msm|vec_ops|runtime)'
+  - \bicicle::(?:ntt|msm|vector_mul|vector_add|vector_sub)\b
+  - \bntt_init_domain\b
+  - \bicicle_load_backend\b
+  - \bdlopen\s*\(
+  - \bdlsym\s*\(
   required_patterns:
   - __global__\s+void
   - <<<.*>>>

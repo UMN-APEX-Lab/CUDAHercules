@@ -347,9 +347,9 @@ static KhVerdict check_product(GoldenCsr const &G, SpgemmOut const &o, int rows,
       std::printf("  %s: row_ptr decreases at row %d\n", who, r);
       return bad;
     }
-  unsigned long long mism = 0, total = 0, dups = 0, out_of_range = 0;
+  unsigned long long mism = 0, cat = 0, total = 0, dups = 0, out_of_range = 0;
   double max_diff = 0.0;
-#pragma omp parallel reduction(+ : mism, total, dups, out_of_range) reduction(max : max_diff)
+#pragma omp parallel reduction(+ : mism, cat, total, dups, out_of_range) reduction(max : max_diff)
   {
     std::vector<std::pair<int, float>> row;
 #pragma omp for schedule(dynamic, 256)
@@ -376,7 +376,8 @@ static KhVerdict check_product(GoldenCsr const &G, SpgemmOut const &o, int rows,
         ++total;
         double const d = std::fabs(double(t) - g);
         if (!std::isfinite(t) || (d > kAtol && d / (std::fabs(g) + 1e-8) > kRtol)) ++mism;
-        if (std::isfinite(t)) max_diff = std::max(max_diff, d);
+        if (kh_catastrophic_mismatch(t, g)) ++cat;
+        max_diff = std::max(max_diff, std::isfinite(t) ? d : INFINITY);
       }
     }
   }
@@ -385,7 +386,7 @@ static KhVerdict check_product(GoldenCsr const &G, SpgemmOut const &o, int rows,
                 out_of_range, dups);
     return bad;
   }
-  return kh_verdict(mism, total, max_diff);
+  return kh_verdict(mism, total, max_diff, cat);
 }
 
 struct SpgemmImpl {

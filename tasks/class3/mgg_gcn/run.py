@@ -154,7 +154,8 @@ def main():
 
     r = run()
 
-    passed = r['returncode'] == 0 and r['mpi_time_ms'] > 0
+    validated = 'Validation status: True' in r['output']
+    passed = r['returncode'] == 0 and r['mpi_time_ms'] > 0 and validated
 
     print(f"\n=== Summary ===")
     if passed:

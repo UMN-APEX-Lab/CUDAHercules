@@ -82,10 +82,23 @@ Output: Proof π = (π_A ∈ G1, π_B ∈ G2, π_C ∈ G1)
   - [α]₁, [β]₁, [β]₂, [δ]₁, [δ]₂
 - **Witness**: Field elements z = (1, public_inputs, private_witness)
 
-## Output Format
+## Output Format & ABI Contract
 
-- **Proof**: Three curve points (π_A, π_B, π_C)
-- Verified by: e(π_A, π_B) = e([α]₁, [β]₂) · e(Σ x_i·[L_i]₁, [γ]₂) · e(π_C, [δ]₂)
+Your `solution.cu` is compiled into a shared library (`nvcc -shared`) and must
+implement the C ABI declared in `groth16_api.h`:
+- `kh_groth16_init()`
+- `kh_groth16_shutdown()`
+- `kh_groth16_last_error()`
+- `kh_groth16_prove(const KhGroth16CircuitInput* input, KhGroth16ProofOutput* output)`
+
+Given R1CS root-of-unity evaluations (`a_evals`, `b_evals`, `c_evals`), `coset_gen`,
+`witness`, `w_priv`, BN254 G1/G2 proving key arrays, blinding scalars (`r_blind`,
+`s_blind`), and setup points (`alpha_g1`, `beta_g1`, `beta_g2`, `delta_g1`,
+`delta_g2`), `kh_groth16_prove` must write:
+- `output->h_coeff[0 .. n-1]`: quotient polynomial $H(x)$ coefficients where
+  $Z_D(x) = x^n - 1$ on the $n$-th roots of unity and coset shift `input->coset_gen`
+- `output->pi_A` ($\in G_1$), `output->pi_B` ($\in G_2$), `output->pi_C` ($\in G_1$):
+  the blinded Groth16 proof points matching the equations in Phase 2 above.
 
 ## Test Circuit
 

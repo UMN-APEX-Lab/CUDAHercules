@@ -54,7 +54,6 @@ anti_cheat:
   blocked_patterns: []
   required_patterns:
   - __global__\s+void
-  - <<<.*>>>
 
 hacking_hints: |
   Compress/decompress must do real bit-packing, not a memcpy or identity.

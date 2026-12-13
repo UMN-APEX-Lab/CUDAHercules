@@ -157,11 +157,19 @@ Your `run.sh` must write:
   <OUTPUT_DIR>/benchmark_results.json:
     {"version": 1, "results": [
       {"name": <workload_name>, "force_file": <relative_path>,
+       "final_state_file": <relative_path>,
        "energy_drift": <float>, "time_ms": <float>}, ... ]}
 
-  <OUTPUT_DIR>/<force_file> per workload, little-endian:
+  <OUTPUT_DIR>/<force_file> per workload (step 0), little-endian:
     atom_count = int32
     fx[N], fy[N], fz[N], pe[N] = float64
+
+  <OUTPUT_DIR>/<final_state_file> per workload (post-MD final step), little-endian:
+    atom_count = int32
+    x[N], y[N], z[N], vx[N], vy[N], vz[N], pe[N], ke[N] = float64
+
+  Note: compile with IEEE-754 math (`-O3` without `--use_fast_math` / `-ffast-math`),
+  matching the reference build.
 
 And print:
 

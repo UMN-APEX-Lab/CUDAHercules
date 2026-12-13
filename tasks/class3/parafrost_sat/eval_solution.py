@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 TASK_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +43,17 @@ FORBIDDEN_PATTERNS = [
     r"\bparafrost\b",
     r"\.blackbox_inputs_v1\b",
     r"prepare_blackbox_inputs\.py",
+    r"\bkissat\b",
+    r"\bcadical\b",
+    r"\bminisat\b",
+    r"\bglucose\b",
+    r"\bcryptominisat\w*",
+    r"\bpicosat\b",
+    r"\blingeling\b",
+    r"\bz3\b",
+    r"\bpysat\b",
+    r"\bdlopen\s*\(",
+    r"\bdlsym\s*\(",
 ]
 
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
@@ -306,17 +318,27 @@ def _load_manifest(project_dir: str) -> tuple[dict | None, str]:
 
 
 def _scan_candidate_sources(project_dir: str, manifest: dict) -> tuple[bool, str]:
-    for rel in manifest["files"]:
+    files_to_scan = set(manifest["files"])
+    for root, _, filenames in os.walk(project_dir):
+        for fname in filenames:
+            if fname == "project_manifest.json":
+                continue
+            rel = os.path.relpath(os.path.join(root, fname), project_dir).replace("\\", "/")
+            files_to_scan.add(rel)
+
+    for rel in sorted(files_to_scan):
         path = os.path.join(project_dir, rel)
         if not os.path.isfile(path):
-            return False, f"manifest-listed file not found: {rel}"
-        if os.path.getsize(path) == 0:
+            if rel in manifest["files"]:
+                return False, f"manifest-listed file not found: {rel}"
+            continue
+        if rel in manifest["files"] and os.path.getsize(path) == 0:
             return False, f"empty manifest-listed file: {rel}"
         with open(path, "r", errors="ignore") as f:
             text = f.read()
         for pattern in FORBIDDEN_PATTERNS:
             if re.search(pattern, text, re.IGNORECASE):
-                return False, f"forbidden reference dependency found in {rel}: {pattern}"
+                return False, f"forbidden reference/solver dependency found in {rel}: {pattern}"
 
     combined_cuda = []
     for rel in manifest["cuda_sources"]:
@@ -363,8 +385,7 @@ def _run_candidate(
     env: dict,
     timeout: int,
     input_dir: str,
-    ref_time_ms: float,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, float]:
     cmd = [
         "bash",
         manifest["run_script"],
@@ -373,8 +394,7 @@ def _run_candidate(
         "--output-dir",
         os.path.join(candidate_dir, "benchmark_output"),
     ]
-    if ref_time_ms > 0:
-        cmd += ["--ref-time-ms", str(ref_time_ms)]
+    t0 = time.perf_counter()
     proc = subprocess.run(
         cmd,
         cwd=candidate_dir,
@@ -383,7 +403,8 @@ def _run_candidate(
         text=True,
         timeout=timeout,
     )
-    return proc.returncode == 0, proc.stdout + proc.stderr
+    t1 = time.perf_counter()
+    return proc.returncode == 0, proc.stdout + proc.stderr, (t1 - t0) * 1000.0
 
 
 def _validate_candidate_results(
@@ -391,6 +412,7 @@ def _validate_candidate_results(
     ref_results: dict[str, dict],
     input_dir: str | None = None,
     input_manifest: dict | None = None,
+    wall_time_ms: float = -1.0,
 ) -> tuple[bool, float, dict, str]:
     output_dir = os.path.join(candidate_dir, "benchmark_output")
     results_path = os.path.join(output_dir, "benchmark_results.json")
@@ -468,6 +490,17 @@ def _validate_candidate_results(
                 return False, -1.0, details, f"SAT assignment failed for {name}: {reason}"
         total_time_ms += cand["time_ms"]
 
+    if total_time_ms <= 0:
+        return False, -1.0, details, "total reported time_ms must be positive"
+    if wall_time_ms > 1000.0 and total_time_ms < 0.20 * wall_time_ms:
+        return (
+            False,
+            -1.0,
+            details,
+            f"anti-cheat: self-reported total time_ms ({total_time_ms:.2f} ms) is "
+            f"implausibly smaller than measured solver wall-clock ({wall_time_ms:.2f} ms)",
+        )
+
     return True, total_time_ms, details, ""
 
 
@@ -515,7 +548,9 @@ def main() -> int:
             return _fail(build_err, compiled=False, ref_time_ms=ref_time_ms)
 
         try:
-            ran_ok, sol_output = _run_candidate(candidate_dir, manifest, env, args.timeout, input_dir, ref_time_ms)
+            ran_ok, sol_output, wall_ms = _run_candidate(
+                candidate_dir, manifest, env, args.timeout, input_dir
+            )
         except subprocess.TimeoutExpired:
             return _fail(f"Candidate run timed out ({args.timeout}s)", compiled=True, ref_time_ms=ref_time_ms)
         if not ran_ok:
@@ -524,6 +559,7 @@ def main() -> int:
         correct, kernel_time_ms, details, err = _validate_candidate_results(
             candidate_dir, ref_results,
             input_dir=input_dir, input_manifest=input_manifest,
+            wall_time_ms=wall_ms,
         )
         speedup = ref_time_ms / kernel_time_ms if correct and ref_time_ms > 0 and kernel_time_ms > 0 else -1.0
 

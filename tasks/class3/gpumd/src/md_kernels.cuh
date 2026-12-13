@@ -334,14 +334,45 @@ __global__ void kernel_structure_factor(
     const float* __restrict__ kx_a, const float* __restrict__ ky_a, const float* __restrict__ kz_a,
     float* S_real, float* S_imag)
 {
-    int nk=blockIdx.x*blockDim.x+threadIdx.x;
-    if(nk>=num_kpoints) return;
-    float sr=0,si=0,kx=kx_a[nk],ky=ky_a[nk],kz=kz_a[nk];
-    for(int n=0;n<N;n++){
-        float kr=kx*(float)x[n]+ky*(float)y[n]+kz*(float)z[n], s,c;
-        sincosf(kr,&s,&c); float q=charge[n]; sr+=q*c; si-=q*s;
+    // One thread block per k-vector; threads cooperatively reduce over N atoms.
+    int nk = blockIdx.x;
+    if (nk >= num_kpoints) return;
+    float kx = kx_a[nk], ky = ky_a[nk], kz = kz_a[nk];
+    float sr = 0.0f, si = 0.0f;
+    for (int n = threadIdx.x; n < N; n += blockDim.x) {
+        float kr = kx * (float)x[n] + ky * (float)y[n] + kz * (float)z[n];
+        float s, c;
+        sincosf(kr, &s, &c);
+        float q = charge[n];
+        sr += q * c;
+        si -= q * s;
     }
-    S_real[nk]=sr; S_imag[nk]=si;
+    for (int off = 16; off > 0; off >>= 1) {
+        sr += __shfl_down_sync(0xffffffff, sr, off);
+        si += __shfl_down_sync(0xffffffff, si, off);
+    }
+    __shared__ float warp_sr[32];
+    __shared__ float warp_si[32];
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    int num_warps = (blockDim.x + 31) >> 5;
+    if (lane == 0) {
+        warp_sr[wid] = sr;
+        warp_si[wid] = si;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float b_sr = (lane < num_warps) ? warp_sr[lane] : 0.0f;
+        float b_si = (lane < num_warps) ? warp_si[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            b_sr += __shfl_down_sync(0xffffffff, b_sr, off);
+            b_si += __shfl_down_sync(0xffffffff, b_si, off);
+        }
+        if (lane == 0) {
+            S_real[nk] = b_sr;
+            S_imag[nk] = b_si;
+        }
+    }
 }
 
 __global__ void kernel_kspace_force(

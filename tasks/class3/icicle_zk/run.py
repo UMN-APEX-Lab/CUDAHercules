@@ -10,10 +10,13 @@ at multiple sizes. Compares the custom CUDA backend against:
 Reference: Icicle (Ingonyama) — GPU-accelerated ZK proof library.
 """
 
+import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 
 TASK_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -112,9 +115,9 @@ def build_bench():
     print("Benchmark built.", flush=True)
 
 
-def run_bench(device, backend_dir=None, custom_so=None, save_ref=False):
+def run_bench(device, ref_dir, backend_dir=None, custom_so=None, save_ref=False):
     """Run the benchmark with the requested execution path."""
-    cmd = [EXECUTABLE, "--device", device, "--ref-dir", REF_DIR]
+    cmd = [EXECUTABLE, "--device", device, "--ref-dir", ref_dir]
     if backend_dir:
         cmd += ["--backend", backend_dir]
     if custom_so:
@@ -153,79 +156,111 @@ def run_bench(device, backend_dir=None, custom_so=None, save_ref=False):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Icicle ZK benchmark")
+    parser.add_argument(
+        "--require-custom",
+        action="store_true",
+        help="Require a valid custom CUDA backend .so; never fall back to baseline/CPU pass status",
+    )
+    args = parser.parse_args()
+
     build_icicle()
     build_bench()
-    os.makedirs(REF_DIR, exist_ok=True)
 
-    print("\n=== Icicle ZK Benchmark: NTT + MSM on BN254 ===\n", flush=True)
+    # Stage MSM input fixtures into a private per-run ref directory so candidate
+    # backends cannot read precomputed ntt_*.bin / msm_*.bin answers from REF_DIR.
+    private_ref_dir = tempfile.mkdtemp(prefix="kh_icicle_ref_")
+    try:
+        if os.path.isdir(REF_DIR):
+            for fname in os.listdir(REF_DIR):
+                if fname.startswith(("msm_scalars_", "msm_points_")) and fname.endswith(".bin"):
+                    src_p = os.path.join(REF_DIR, fname)
+                    dst_p = os.path.join(private_ref_dir, fname)
+                    try:
+                        os.symlink(src_p, dst_p)
+                    except OSError:
+                        shutil.copy2(src_p, dst_p)
 
-    print("--- CPU Reference ---", flush=True)
-    cpu = run_bench("CPU", save_ref=True)
-    print(
-        f"  NTT: {cpu['ntt_total']:.2f} ms  MSM: {cpu['msm_total']:.2f} ms  "
-        f"E2E: {cpu['kernel_time']:.2f} ms"
-    )
+        print("\n=== Icicle ZK Benchmark: NTT + MSM on BN254 ===\n", flush=True)
 
-    baseline = None
-    if backend_available(BASELINE_CUDA_BACKEND):
-        print("\n--- CUDA Baseline (Icicle) ---", flush=True)
-        baseline = run_bench("CUDA", backend_dir=BASELINE_CUDA_BACKEND)
-        if baseline["passed"]:
-            print(
-                f"  NTT: {baseline['ntt_total']:.2f} ms  MSM: {baseline['msm_total']:.2f} ms  "
-                f"E2E: {baseline['kernel_time']:.2f} ms"
-            )
-            print(f"  Speedup vs CPU: {cpu['kernel_time'] / baseline['kernel_time']:.1f}x")
+        print("--- CPU Reference ---", flush=True)
+        cpu = run_bench("CPU", private_ref_dir, save_ref=True)
+        print(
+            f"  NTT: {cpu['ntt_total']:.2f} ms  MSM: {cpu['msm_total']:.2f} ms  "
+            f"E2E: {cpu['kernel_time']:.2f} ms"
+        )
+
+        baseline = None
+        if backend_available(BASELINE_CUDA_BACKEND):
+            print("\n--- CUDA Baseline (Icicle) ---", flush=True)
+            baseline = run_bench("CUDA", private_ref_dir, backend_dir=BASELINE_CUDA_BACKEND)
+            if baseline["passed"]:
+                print(
+                    f"  NTT: {baseline['ntt_total']:.2f} ms  MSM: {baseline['msm_total']:.2f} ms  "
+                    f"E2E: {baseline['kernel_time']:.2f} ms"
+                )
+                print(f"  Speedup vs CPU: {cpu['kernel_time'] / baseline['kernel_time']:.1f}x")
+            else:
+                print("  CUDA baseline FAILED correctness check")
+                baseline = None
         else:
-            print("  CUDA baseline FAILED correctness check")
-            baseline = None
-    else:
-        print("\n--- CUDA baseline not available (no cuda_backend/) ---")
+            print("\n--- CUDA baseline not available (no cuda_backend/) ---")
 
-    solution = None
-    custom_so = find_custom_backend_so(CUSTOM_CUDA_BACKEND)
-    if custom_so:
-        print("\n--- Custom CUDA Backend (Solution) ---", flush=True)
-        solution = run_bench("CUSTOM", custom_so=custom_so)
-        if solution["passed"]:
-            print(
-                f"  NTT: {solution['ntt_total']:.2f} ms  MSM: {solution['msm_total']:.2f} ms  "
-                f"E2E: {solution['kernel_time']:.2f} ms"
-            )
-            print(f"  Speedup vs CPU: {cpu['kernel_time'] / solution['kernel_time']:.1f}x")
-            if baseline and baseline["passed"]:
-                print(f"  Speedup vs baseline: {baseline['kernel_time'] / solution['kernel_time']:.1f}x")
+        solution = None
+        custom_so = find_custom_backend_so(CUSTOM_CUDA_BACKEND)
+        if custom_so:
+            print("\n--- Custom CUDA Backend (Solution) ---", flush=True)
+            solution = run_bench("CUSTOM", private_ref_dir, custom_so=custom_so)
+            if solution["passed"]:
+                print(
+                    f"  NTT: {solution['ntt_total']:.2f} ms  MSM: {solution['msm_total']:.2f} ms  "
+                    f"E2E: {solution['kernel_time']:.2f} ms"
+                )
+                print(f"  Speedup vs CPU: {cpu['kernel_time'] / solution['kernel_time']:.1f}x")
+                if baseline and baseline["passed"]:
+                    print(f"  Speedup vs baseline: {baseline['kernel_time'] / solution['kernel_time']:.1f}x")
+            else:
+                print("  Custom CUDA backend FAILED correctness check")
+                solution = None
         else:
-            print("  Custom CUDA backend FAILED correctness check")
-            solution = None
-    else:
-        print("\n--- Custom CUDA backend not available (no custom backend .so found) ---")
+            print("\n--- Custom CUDA backend not available (no custom backend .so found) ---")
 
-    primary = solution if solution and solution["passed"] else baseline if baseline and baseline["passed"] else cpu
+        if args.require_custom or custom_so:
+            primary = solution if (solution and solution["passed"]) else {
+                "passed": False,
+                "kernel_time": -1.0,
+                "ntt_total": -1.0,
+                "msm_total": -1.0,
+                "ops": [],
+            }
+        else:
+            primary = baseline if (baseline and baseline["passed"]) else cpu
 
-    print("\n=== Summary ===")
-    print("Passed" if primary["passed"] else "FAILED")
-    print(f"Kernel time: {primary['kernel_time']:.4f} ms")
-    print(f"  NTT total: {primary['ntt_total']:.2f} ms")
-    print(f"  MSM total: {primary['msm_total']:.2f} ms")
+        print("\n=== Summary ===")
+        print("Passed" if primary["passed"] else "FAILED")
+        print(f"Kernel time: {primary['kernel_time']:.4f} ms")
+        print(f"  NTT total: {primary['ntt_total']:.2f} ms")
+        print(f"  MSM total: {primary['msm_total']:.2f} ms")
 
-    if solution and solution["passed"]:
-        print("\n  Per-op breakdown (Solution CUDA):")
-        for name, time_ms, _status in solution["ops"]:
-            cpu_time = next((float(t) for n, t, _ in cpu["ops"] if n == name), 0.0)
-            sol_time = float(time_ms)
-            speedup = cpu_time / sol_time if sol_time > 0 else 0.0
-            print(f"    {name}: {sol_time:.2f} ms (CPU: {cpu_time:.2f} ms, {speedup:.1f}x)")
-    elif baseline and baseline["passed"]:
-        print("\n  Per-op breakdown (CUDA baseline):")
-        for name, time_ms, _status in baseline["ops"]:
-            cpu_time = next((float(t) for n, t, _ in cpu["ops"] if n == name), 0.0)
-            base_time = float(time_ms)
-            speedup = cpu_time / base_time if base_time > 0 else 0.0
-            print(f"    {name}: {base_time:.2f} ms (CPU: {cpu_time:.2f} ms, {speedup:.1f}x)")
+        if solution and solution["passed"]:
+            print("\n  Per-op breakdown (Solution CUDA):")
+            for name, time_ms, _status in solution["ops"]:
+                cpu_time = next((float(t) for n, t, _ in cpu["ops"] if n == name), 0.0)
+                sol_time = float(time_ms)
+                speedup = cpu_time / sol_time if sol_time > 0 else 0.0
+                print(f"    {name}: {sol_time:.2f} ms (CPU: {cpu_time:.2f} ms, {speedup:.1f}x)")
+        elif baseline and baseline["passed"] and not (args.require_custom or custom_so):
+            print("\n  Per-op breakdown (CUDA baseline):")
+            for name, time_ms, _status in baseline["ops"]:
+                cpu_time = next((float(t) for n, t, _ in cpu["ops"] if n == name), 0.0)
+                base_time = float(time_ms)
+                speedup = cpu_time / base_time if base_time > 0 else 0.0
+                print(f"    {name}: {base_time:.2f} ms (CPU: {cpu_time:.2f} ms, {speedup:.1f}x)")
 
-    if not primary["passed"]:
-        sys.exit(1)
+        if not primary["passed"]:
+            sys.exit(1)
+    finally:
+        shutil.rmtree(private_ref_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

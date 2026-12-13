@@ -25,7 +25,6 @@ runner:
     CUDA_GENCODE: -gencode arch=compute_100a,code=sm_100a
   solution_files:
   - solution.cu
-  - wrapper.cpp
 build:
   cmd: ''
   clean_cmd: ''

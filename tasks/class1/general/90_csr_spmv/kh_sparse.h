@@ -162,45 +162,57 @@ static void kh_poison(void *p, size_t bytes) {
 // ------------------------------------------------------------------------------------------------
 // Correctness criterion (applied to every output element against an FP64 golden value g):
 //   an element t matches if it is finite and (|t - g| <= atol or |t - g| / (|g| + 1e-8) <= rtol);
-//   a result is correct if at most max_mismatch_rate of its elements mismatch.
+//   a result is correct if zero elements have non-finite or catastrophic (> 10x tolerance) error
+//   and at most max_mismatch_rate of its elements exceed the primary FP32 rounding bound.
 // ------------------------------------------------------------------------------------------------
-constexpr double kAtol = 0.01, kRtol = 0.01, kMaxMismatchRate = 0.001;
+constexpr double kAtol = 0.01, kRtol = 0.01, kMaxMismatchRate = 0.0001;
+constexpr double kCatastrophicScale = 10.0;
 
 struct KhCheckCounters {
   unsigned long long mismatches;
+  unsigned long long catastrophic;
   unsigned long long total;
   double max_diff;
 };
 
-__device__ inline bool kh_mismatch(float t, double g) {
+__host__ __device__ inline bool kh_mismatch(float t, double g) {
   if (!isfinite(t)) return true;
   double const d = fabs(double(t) - g);
   return d > kAtol && d / (fabs(g) + 1e-8) > kRtol;
 }
 
+__host__ __device__ inline bool kh_catastrophic_mismatch(float t, double g) {
+  if (!isfinite(t)) return true;
+  double const d = fabs(double(t) - g);
+  return d > (kCatastrophicScale * kAtol) && d / (fabs(g) + 1e-8) > (kCatastrophicScale * kRtol);
+}
+
 __device__ inline void kh_atomic_max_nonneg(double *addr, double v) {
-  // Non-negative doubles order like their bit patterns.
+  // Non-negative doubles (including +infinity) order like their bit patterns.
   atomicMax(reinterpret_cast<unsigned long long *>(addr), __double_as_longlong(v));
 }
 
 struct KhVerdict {
   bool pass;
-  unsigned long long mismatches, total;
+  unsigned long long mismatches, catastrophic, total;
   double max_diff;
 };
 
 static void kh_print_verdict(char const *who, KhVerdict const &v) {
-  std::printf("  %s: %llu / %llu mismatched elements (%.4f%%, limit %.2f%%), max |diff| %.3e -> %s\n", who,
-              v.mismatches, v.total, v.total ? 100.0 * double(v.mismatches) / double(v.total) : 0.0,
-              100.0 * kMaxMismatchRate, v.max_diff, v.pass ? "ok" : "FAIL");
+  std::printf("  %s: %llu / %llu mismatched elements (%.4f%%, limit %.4f%%, catastrophic %llu), max |diff| %.3e -> %s\n",
+              who, v.mismatches, v.total, v.total ? 100.0 * double(v.mismatches) / double(v.total) : 0.0,
+              100.0 * kMaxMismatchRate, v.catastrophic, v.max_diff, v.pass ? "ok" : "FAIL");
 }
 
-static KhVerdict kh_verdict(unsigned long long mismatches, unsigned long long total, double max_diff) {
+static KhVerdict kh_verdict(unsigned long long mismatches, unsigned long long total, double max_diff,
+                            unsigned long long catastrophic = 0) {
   KhVerdict v;
   v.mismatches = mismatches;
+  v.catastrophic = catastrophic;
   v.total = total;
   v.max_diff = max_diff;
-  v.pass = total > 0 && double(mismatches) <= kMaxMismatchRate * double(total);
+  v.pass = total > 0 && catastrophic == 0 && std::isfinite(max_diff) &&
+           double(mismatches) <= kMaxMismatchRate * double(total);
   return v;
 }
 

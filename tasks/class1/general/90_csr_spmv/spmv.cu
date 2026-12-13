@@ -228,7 +228,8 @@ __global__ void kh_spmv_check_kernel(KhDevCsr A, float const *y, uint64_t seed, 
     if (lane == 0) {
       float const t = y[r];
       if (kh_mismatch(t, g)) atomicAdd(&c->mismatches, 1ull);
-      if (isfinite(t)) kh_atomic_max_nonneg(&c->max_diff, fabs(double(t) - g));
+      if (kh_catastrophic_mismatch(t, g)) atomicAdd(&c->catastrophic, 1ull);
+      kh_atomic_max_nonneg(&c->max_diff, isfinite(t) ? fabs(double(t) - g) : INFINITY);
     }
   }
 }
@@ -241,7 +242,7 @@ static KhVerdict kh_spmv_check(KhDevCsr const &A, float const *y, uint64_t seed)
   KhCheckCounters h;
   kh_sparse_cuda(cudaMemcpy(&h, c, sizeof(h), cudaMemcpyDeviceToHost), "check");
   cudaFree(c);
-  return kh_verdict(h.mismatches, (unsigned long long)A.rows, h.max_diff);
+  return kh_verdict(h.mismatches, (unsigned long long)A.rows, h.max_diff, h.catastrophic);
 }
 
 struct SpmvImpl {

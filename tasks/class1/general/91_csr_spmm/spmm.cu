@@ -231,7 +231,8 @@ __global__ void kh_spmm_check_kernel(KhDevCsr A, float const *C, int K, uint64_t
         g += double(A.v[j]) * double(kh_hash_unit(seed, uint64_t(A.ci[j]) * K + k));
       float const t = C[size_t(r) * K + k];
       if (kh_mismatch(t, g)) atomicAdd(&c->mismatches, 1ull);
-      if (isfinite(t)) kh_atomic_max_nonneg(&c->max_diff, fabs(double(t) - g));
+      if (kh_catastrophic_mismatch(t, g)) atomicAdd(&c->catastrophic, 1ull);
+      kh_atomic_max_nonneg(&c->max_diff, isfinite(t) ? fabs(double(t) - g) : INFINITY);
     }
   }
 }
@@ -245,7 +246,7 @@ static KhVerdict kh_spmm_check(KhDevCsr const &A, float const *C, int K, uint64_
   KhCheckCounters h;
   kh_sparse_cuda(cudaMemcpy(&h, c, sizeof(h), cudaMemcpyDeviceToHost), "check");
   cudaFree(c);
-  return kh_verdict(h.mismatches, (unsigned long long)A.rows * K, h.max_diff);
+  return kh_verdict(h.mismatches, (unsigned long long)A.rows * K, h.max_diff, h.catastrophic);
 }
 
 struct SpmmImpl {

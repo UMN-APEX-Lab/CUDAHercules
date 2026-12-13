@@ -101,7 +101,7 @@ __global__ void agnn_backward_kernel(
             int nid = column_index[nidx];
             float attn = edge_attention[nidx];
             for (int d = laneid; d < dim; d += WARP_SIZE) {
-                atomicAdd(&grad_input[warpId * dim + d], attn * grad_output[nid * dim + d]);
+                atomicAdd(&grad_input[nid * dim + d], attn * grad_output[warpId * dim + d]);
             }
         }
     }
