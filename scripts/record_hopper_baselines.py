@@ -125,7 +125,7 @@ def main():
     evidence = dict(metadata=metadata, counts=dict(make=25, fa3=60, tk_independent_oracles=4),
                     make=make, fa3=fa3_summary, tk_independent_oracles=tk,
                     split_tuning=[{k: r[k] for k in ["task", "passed", "split_tuning_ms", "best_num_splits"]} for r in splits])
-    report = ROOT / "docs/validation/hopper_h200.json"
+    report = ROOT / "results/hopper_h200_validation.json"
     report.parent.mkdir(exist_ok=True)
     report.write_text(json.dumps(evidence, indent=2) + "\n")
     print(f"Recorded {len(benchmarks)} current baselines: {cache}")
