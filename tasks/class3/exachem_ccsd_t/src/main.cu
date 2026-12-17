@@ -1,11 +1,21 @@
 /*
  * Standalone benchmark harness for ExaChem CCSD(T) fully-fused GPU kernel.
  *
- * Runs multiple test cases representing different molecular systems from the
- * ExaChem benchmark suite plus a non-aligned sparse/heterogeneous contraction test:
- *   - Verifies EVERY per-tile entry d_energies[0 .. 2*numBlks-1] when --check-ref is used.
- *   - Exercises sparse -1 execution-flag skips and heterogeneous h7b/p7b block lengths.
- *   - Uses fast deterministic GPU tensor initialization and cold-L2 median CUDA event timing.
+ * Loads authentic converged PySCF RHF-CCSD spin-orbital molecular tensors
+ * (T1, T2, anti-symmetrized 2-electron MO integrals <pq||rs>, Hartree-Fock
+ * orbital energies, Sz spin-conservation -1 execution masks, and heterogeneous
+ * spin-tile dimensions) across seven real molecular and PubChem 3D pharmaceutical
+ * systems:
+ *   1. H2O / aug-cc-pVDZ
+ *   2. CH3OH (Methanol) / cc-pVDZ
+ *   3. PubChem Caffeine (CID 2519) / 6-31G       (1,000,000 grid blocks)
+ *   4. C6H6 (Benzene) / 6-31G
+ *   5. PubChem Ibuprofen (CID 3672) / 6-31G      (700,000 non-aligned grid blocks)
+ *   6. HCONH2 (Formamide) / cc-pVDZ
+ *   7. PubChem Aspirin (CID 2244) / 6-31G        (729,000 grid blocks)
+ *
+ * Verifies EVERY per-tile entry d_energies[0 .. 2*numBlks-1] with NaN output
+ * poisoning when --check-ref is used, and reports cold-L2 median CUDA event timing.
  *
  * Original kernel: ExaChem (Apache 2.0) - Pacific Northwest National Laboratory
  */
@@ -29,49 +39,70 @@
 
 struct TestCase {
     const char* name;
-    int noab, nvab;           // number of occupied/virtual orbital blocks
-    int h1, h2, h3;           // occupied tile dimensions for this task
-    int p4, p5, p6;           // virtual tile dimensions for this task
-    int h7_dim;               // default occupied orbital block size for D1 inner loop
-    int p7_dim;               // default virtual orbital block size for D2 inner loop
-    bool sparse_hetero;       // test -1 execution skips & heterogeneous h7b/p7b lengths
+    const char* exabin_file;
+    int noab, nvab;           // fallback number of occupied/virtual orbital blocks
+    int h1, h2, h3;           // fallback occupied tile dimensions
+    int p4, p5, p6;           // fallback virtual tile dimensions
+    int h7_dim;               // fallback occupied inner-loop block size
+    int p7_dim;               // fallback virtual inner-loop block size
+    bool sparse_hetero;       // fallback -1 execution skips & heterogeneous h7b/p7b lengths
     int timed_rounds;         // number of cold-L2 timed launches
     uint64_t seed;
 };
 
 static const TestCase TEST_CASES[] = {
-    // ---- H2O / cc-pvdz (Oa=5, Va=19, tilesize=40) ----
-    {"H2O_cc-pvdz",
-     1, 1,
-     5, 5, 5,
-     19, 19, 19,
-     5, 19, false, 5, 1043ULL},
+    {"H2O_aug_cc_pvdz",
+     "H2O_aug_cc_pvdz.exabin",
+     2, 4,
+     4, 4, 4,
+     18, 18, 18,
+     4, 18, true, 5, 1043ULL},
 
-    // ---- Sparse skips + heterogeneous h7b/p7b + non-aligned tile boundaries ----
-    {"SparseHetero_nonaligned",
-     5, 13,
-     37, 33, 29,
-     31, 27, 19,
-     37, 31, true, 3, 7777ULL},
+    {"CH3OH_cc_pvdz",
+     "CH3OH_cc_pvdz.exabin",
+     4, 4,
+     4, 3, 4,
+     20, 19, 20,
+     4, 20, true, 5, 2089ULL},
 
-    // ---- Ubiquitin / 6-31g (Oa=146, Va=278, tilesize=40) ----
-    {"Ubiquitin_6-31g",
-     4, 7,
+    {"PubChem_Caffeine_6_31g",
+     "PubChem_Caffeine_6_31g.exabin",
+     2, 6,
+     37, 37, 37,
      40, 40, 40,
-     40, 40, 40,
-     40, 40, false, 3, 4049ULL},
+     37, 40, true, 4, 3519ULL},
 
-    // ---- Water-53 / cc-pvdz (Oa=235, Va=1007, tilesize=40) ----
-    {"W53_cc-pvdz",
-     6, 26,
-     40, 40, 35,
-     40, 40, 7,
-     40, 40, false, 3, 6068ULL},
+    {"C6H6_6_31g",
+     "C6H6_6_31g.exabin",
+     4, 4,
+     8, 7, 8,
+     23, 22, 23,
+     8, 23, true, 5, 4211ULL},
+
+    {"PubChem_Ibuprofen_6_31g",
+     "PubChem_Ibuprofen_6_31g.exabin",
+     2, 8,
+     40, 40, 40,
+     40, 40, 27,
+     40, 40, true, 4, 5672ULL},
+
+    {"HCONH2_cc_pvdz",
+     "HCONH2_cc_pvdz.exabin",
+     4, 4,
+     5, 4, 5,
+     23, 22, 23,
+     5, 23, true, 5, 6777ULL},
+
+    {"PubChem_Aspirin_6_31g",
+     "PubChem_Aspirin_6_31g.exabin",
+     2, 6,
+     34, 34, 34,
+     40, 40, 40,
+     34, 40, true, 4, 7244ULL},
 };
 
 static const int NUM_TEST_CASES = sizeof(TEST_CASES) / sizeof(TEST_CASES[0]);
 
-// Fast deterministic SplitMix64 GPU tensor filler (avoids ~30s CPU RNG overhead on 6 GB W53 tensors)
 __global__ void fill_tensor_kernel(double* out, size_t n, uint64_t seed) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t stride = (size_t)gridDim.x * blockDim.x;
@@ -101,6 +132,28 @@ static float median_ms(std::vector<float> v) {
     std::sort(v.begin(), v.end());
     size_t n = v.size();
     return (n % 2 == 1) ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+}
+
+static bool fread_exact(void* dst, size_t elem_sz, size_t cnt, FILE* f) {
+    return std::fread(dst, elem_sz, cnt, f) == cnt;
+}
+
+static std::string resolve_exabin_path(const char* fname) {
+    if (!fname) return "";
+    std::vector<std::string> candidates;
+    if (const char* env_dir = std::getenv("HERCULES_DATA_DIR")) {
+        candidates.push_back(std::string(env_dir) + "/exachem/" + fname);
+    }
+    candidates.push_back(std::string("data/") + fname);
+    candidates.push_back(std::string("../data/") + fname);
+    for (const auto& p : candidates) {
+        FILE* f = std::fopen(p.c_str(), "rb");
+        if (f) {
+            std::fclose(f);
+            return p;
+        }
+    }
+    return "";
 }
 
 static bool save_energy_blocks(const std::string& path, const std::vector<double>& energies) {
@@ -183,7 +236,7 @@ struct TestResult {
     bool correct;
 };
 
-static TestResult run_test_case(int case_idx, const TestCase& tc, cudaStream_t stream,
+static TestResult run_test_case(int case_idx, TestCase tc, cudaStream_t stream,
                                 uint8_t* d_l2_flush, size_t l2_flush_bytes,
                                 const char* save_ref_dir, const char* check_ref_dir) {
     TestResult result = {0, 0, 0, false};
@@ -193,36 +246,110 @@ static TestResult run_test_case(int case_idx, const TestCase& tc, cudaStream_t s
     int exec_s1[9];
     int exec_d1[9 * MAX_NOAB];
     int exec_d2[9 * MAX_NVAB];
+    memset(h7b_dims, 0, sizeof(h7b_dims));
+    memset(p7b_dims, 0, sizeof(p7b_dims));
+    memset(exec_s1, -1, sizeof(exec_s1));
     memset(exec_d1, -1, sizeof(exec_d1));
     memset(exec_d2, -1, sizeof(exec_d2));
 
-    int max_hdim = std::max({tc.h1, tc.h2, tc.h3, tc.h7_dim});
-    int max_pdim = std::max({tc.p4, tc.p5, tc.p6, tc.p7_dim});
+    int n_s1_blks = 9, n_d1_blks = 0, n_d2_blks = 0;
+    int max_hdim = 0, max_pdim = 0;
+    std::vector<double> h_evl[6];
+    std::vector<double> h_s1_t1, h_s1_v2, h_d1_t2, h_d1_v2, h_d2_t2, h_d2_v2;
 
-    for (int i = 0; i < tc.noab; i++) {
-        h7b_dims[i] = tc.sparse_hetero ? std::max(3, tc.h7_dim - (i % 3) * 4) : tc.h7_dim;
-        max_hdim = std::max(max_hdim, h7b_dims[i]);
-    }
-    for (int i = 0; i < tc.nvab; i++) {
-        p7b_dims[i] = tc.sparse_hetero ? std::max(3, tc.p7_dim - (i % 4) * 3) : tc.p7_dim;
-        max_pdim = std::max(max_pdim, p7b_dims[i]);
-    }
+    std::string exabin_path = resolve_exabin_path(tc.exabin_file);
+    bool loaded_real = false;
+    if (!exabin_path.empty()) {
+        FILE* f = std::fopen(exabin_path.c_str(), "rb");
+        if (f) {
+            char magic[4];
+            int32_t hdr[11];
+            double et_pyscf = 0.0;
+            if (fread_exact(magic, 1, 4, f) && std::memcmp(magic, "EXA1", 4) == 0 &&
+                fread_exact(hdr, sizeof(int32_t), 11, f) &&
+                fread_exact(&et_pyscf, sizeof(double), 1, f)) {
+                tc.noab = hdr[0]; tc.nvab = hdr[1];
+                tc.h1 = hdr[2]; tc.h2 = hdr[3]; tc.h3 = hdr[4];
+                tc.p4 = hdr[5]; tc.p5 = hdr[6]; tc.p6 = hdr[7];
+                n_s1_blks = hdr[8]; n_d1_blks = hdr[9]; n_d2_blks = hdr[10];
 
-    for (int i = 0; i < 9; i++) {
-        exec_s1[i] = (tc.sparse_hetero && (i == 2 || i == 7)) ? -1 : i;
-    }
-    int off1 = 0;
-    for (int n = 0; n < tc.noab; n++) {
-        for (int i = 0; i < 9; i++) {
-            bool skip = tc.sparse_hetero && (((n * 7 + i * 3) % 10) < 3);
-            exec_d1[n * 9 + i] = skip ? -1 : off1++;
+                if (tc.noab > 0 && tc.noab <= MAX_NOAB && tc.nvab > 0 && tc.nvab <= MAX_NVAB &&
+                    fread_exact(h7b_dims, sizeof(int32_t), tc.noab, f) &&
+                    fread_exact(p7b_dims, sizeof(int32_t), tc.nvab, f) &&
+                    fread_exact(exec_s1, sizeof(int32_t), 9, f) &&
+                    fread_exact(exec_d1, sizeof(int32_t), 9 * tc.noab, f) &&
+                    fread_exact(exec_d2, sizeof(int32_t), 9 * tc.nvab, f)) {
+                    max_hdim = std::max({tc.h1, tc.h2, tc.h3});
+                    for (int i = 0; i < tc.noab; ++i) max_hdim = std::max(max_hdim, h7b_dims[i]);
+                    max_pdim = std::max({tc.p4, tc.p5, tc.p6});
+                    for (int i = 0; i < tc.nvab; ++i) max_pdim = std::max(max_pdim, p7b_dims[i]);
+                    int max_evl = std::max(max_hdim, max_pdim);
+
+                    bool evl_ok = true;
+                    for (int k = 0; k < 6; ++k) {
+                        h_evl[k].resize(max_evl);
+                        if (!fread_exact(h_evl[k].data(), sizeof(double), max_evl, f)) {
+                            evl_ok = false;
+                            break;
+                        }
+                    }
+                    if (evl_ok) {
+                        size_t md_s1_t1 = (size_t)max_pdim * max_hdim;
+                        size_t md_s1_v2 = (size_t)max_pdim * max_pdim * max_hdim * max_hdim;
+                        size_t md_d1_t2 = (size_t)max_pdim * max_pdim * max_hdim * max_hdim;
+                        size_t md_d1_v2 = (size_t)max_pdim * max_hdim * max_hdim * max_hdim;
+                        size_t md_d2_t2 = (size_t)max_pdim * max_pdim * max_hdim * max_hdim;
+                        size_t md_d2_v2 = (size_t)max_pdim * max_pdim * max_pdim * max_hdim;
+
+                        h_s1_t1.resize((size_t)n_s1_blks * md_s1_t1);
+                        h_s1_v2.resize((size_t)n_s1_blks * md_s1_v2);
+                        h_d1_t2.resize((size_t)n_d1_blks * md_d1_t2);
+                        h_d1_v2.resize((size_t)n_d1_blks * md_d1_v2);
+                        h_d2_t2.resize((size_t)n_d2_blks * md_d2_t2);
+                        h_d2_v2.resize((size_t)n_d2_blks * md_d2_v2);
+
+                        loaded_real =
+                            fread_exact(h_s1_t1.data(), sizeof(double), h_s1_t1.size(), f) &&
+                            fread_exact(h_s1_v2.data(), sizeof(double), h_s1_v2.size(), f) &&
+                            fread_exact(h_d1_t2.data(), sizeof(double), h_d1_t2.size(), f) &&
+                            fread_exact(h_d1_v2.data(), sizeof(double), h_d1_v2.size(), f) &&
+                            fread_exact(h_d2_t2.data(), sizeof(double), h_d2_t2.size(), f) &&
+                            fread_exact(h_d2_v2.data(), sizeof(double), h_d2_v2.size(), f);
+                    }
+                }
+            }
+            std::fclose(f);
         }
     }
-    int off2 = 0;
-    for (int n = 0; n < tc.nvab; n++) {
+
+    if (!loaded_real) {
+        n_s1_blks = 9;
+        n_d1_blks = 0;
+        n_d2_blks = 0;
+        max_hdim = std::max({tc.h1, tc.h2, tc.h3, tc.h7_dim});
+        max_pdim = std::max({tc.p4, tc.p5, tc.p6, tc.p7_dim});
+        for (int i = 0; i < tc.noab; i++) {
+            h7b_dims[i] = tc.sparse_hetero ? std::max(3, tc.h7_dim - (i % 2) * 1) : tc.h7_dim;
+            max_hdim = std::max(max_hdim, h7b_dims[i]);
+        }
+        for (int i = 0; i < tc.nvab; i++) {
+            p7b_dims[i] = tc.sparse_hetero ? std::max(6, tc.p7_dim - (i % 3) * 7) : tc.p7_dim;
+            max_pdim = std::max(max_pdim, p7b_dims[i]);
+        }
         for (int i = 0; i < 9; i++) {
-            bool skip = tc.sparse_hetero && (((n * 5 + i * 2) % 10) < 3);
-            exec_d2[n * 9 + i] = skip ? -1 : off2++;
+            exec_s1[i] = (tc.sparse_hetero && (i == 2 || i == 7)) ? -1 : i;
+        }
+        for (int n = 0; n < tc.noab; n++) {
+            for (int i = 0; i < 9; i++) {
+                bool skip = tc.sparse_hetero && (((n * 7 + i * 3) % 10) < 4);
+                exec_d1[n * 9 + i] = skip ? -1 : n_d1_blks++;
+            }
+        }
+        for (int n = 0; n < tc.nvab; n++) {
+            for (int i = 0; i < 9; i++) {
+                bool skip = tc.sparse_hetero && (((n * 5 + i * 2) % 10) < 4);
+                exec_d2[n * 9 + i] = skip ? -1 : n_d2_blks++;
+            }
         }
     }
 
@@ -233,12 +360,12 @@ static TestResult run_test_case(int case_idx, const TestCase& tc, cudaStream_t s
     size_t max_dim_d2_t2 = (size_t)max_pdim * max_pdim * max_hdim * max_hdim;
     size_t max_dim_d2_v2 = (size_t)max_pdim * max_pdim * max_pdim * max_hdim;
 
-    size_t size_s1_t1 = 9 * max_dim_s1_t1;
-    size_t size_s1_v2 = 9 * max_dim_s1_v2;
-    size_t size_d1_t2 = (size_t)std::max(1, off1) * max_dim_d1_t2;
-    size_t size_d1_v2 = (size_t)std::max(1, off1) * max_dim_d1_v2;
-    size_t size_d2_t2 = (size_t)std::max(1, off2) * max_dim_d2_t2;
-    size_t size_d2_v2 = (size_t)std::max(1, off2) * max_dim_d2_v2;
+    size_t size_s1_t1 = (size_t)std::max(1, n_s1_blks) * max_dim_s1_t1;
+    size_t size_s1_v2 = (size_t)std::max(1, n_s1_blks) * max_dim_s1_v2;
+    size_t size_d1_t2 = (size_t)std::max(1, n_d1_blks) * max_dim_d1_t2;
+    size_t size_d1_v2 = (size_t)std::max(1, n_d1_blks) * max_dim_d1_v2;
+    size_t size_d2_t2 = (size_t)std::max(1, n_d2_blks) * max_dim_d2_t2;
+    size_t size_d2_v2 = (size_t)std::max(1, n_d2_blks) * max_dim_d2_v2;
 
     size_t numBlks = (size_t)CEIL_DIV(tc.h3, 4) * CEIL_DIV(tc.h2, 4) *
                      CEIL_DIV(tc.h1, 4) * CEIL_DIV(tc.p6, 4) *
@@ -247,15 +374,12 @@ static TestResult run_test_case(int case_idx, const TestCase& tc, cudaStream_t s
     size_t total_bytes = (size_s1_t1 + size_s1_v2 + size_d1_t2 + size_d1_v2 +
                           size_d2_t2 + size_d2_v2) * sizeof(double);
 
-    printf("  [%s] noab=%d nvab=%d h=(%d,%d,%d) p=(%d,%d,%d) sparse_hetero=%d\n",
-           tc.name, tc.noab, tc.nvab, tc.h1, tc.h2, tc.h3, tc.p4, tc.p5, tc.p6,
-           tc.sparse_hetero ? 1 : 0);
+    printf("  [%s] source=%s noab=%d nvab=%d h=(%d,%d,%d) p=(%d,%d,%d)\n",
+           tc.name, loaded_real ? "PySCF_EXA1" : "offline_fallback",
+           tc.noab, tc.nvab, tc.h1, tc.h2, tc.h3, tc.p4, tc.p5, tc.p6);
     printf("  Grid blocks: %zu, Tensor memory: %.1f MB\n", numBlks, total_bytes / 1e6);
 
     int max_evl_dim = std::max(max_hdim, max_pdim);
-    std::vector<double> h_evl_h(max_evl_dim), h_evl_p(max_evl_dim);
-    fill_eigenvalues(h_evl_h.data(), max_evl_dim, -1.5, -0.1);
-    fill_eigenvalues(h_evl_p.data(), max_evl_dim, 0.5, 0.1);
 
     double *d_s1_t1, *d_s1_v2, *d_d1_t2, *d_d1_v2, *d_d2_t2, *d_d2_v2;
     double *d_energies;
@@ -275,24 +399,38 @@ static TestResult run_test_case(int case_idx, const TestCase& tc, cudaStream_t s
     CUDA_SAFE(cudaMalloc(&d_evl_p5, max_evl_dim * sizeof(double)));
     CUDA_SAFE(cudaMalloc(&d_evl_p6, max_evl_dim * sizeof(double)));
 
-    gpu_fill(d_s1_t1, size_s1_t1, tc.seed + 1, stream);
-    gpu_fill(d_s1_v2, size_s1_v2, tc.seed + 2, stream);
-    gpu_fill(d_d1_t2, size_d1_t2, tc.seed + 3, stream);
-    gpu_fill(d_d1_v2, size_d1_v2, tc.seed + 4, stream);
-    gpu_fill(d_d2_t2, size_d2_t2, tc.seed + 5, stream);
-    gpu_fill(d_d2_v2, size_d2_v2, tc.seed + 6, stream);
-
-    CUDA_SAFE(cudaMemcpyAsync(d_evl_h1, h_evl_h.data(), max_evl_dim * sizeof(double), cudaMemcpyHostToDevice, stream));
-    CUDA_SAFE(cudaMemcpyAsync(d_evl_h2, h_evl_h.data(), max_evl_dim * sizeof(double), cudaMemcpyHostToDevice, stream));
-    CUDA_SAFE(cudaMemcpyAsync(d_evl_h3, h_evl_h.data(), max_evl_dim * sizeof(double), cudaMemcpyHostToDevice, stream));
-    CUDA_SAFE(cudaMemcpyAsync(d_evl_p4, h_evl_p.data(), max_evl_dim * sizeof(double), cudaMemcpyHostToDevice, stream));
-    CUDA_SAFE(cudaMemcpyAsync(d_evl_p5, h_evl_p.data(), max_evl_dim * sizeof(double), cudaMemcpyHostToDevice, stream));
-    CUDA_SAFE(cudaMemcpyAsync(d_evl_p6, h_evl_p.data(), max_evl_dim * sizeof(double), cudaMemcpyHostToDevice, stream));
+    if (loaded_real) {
+        CUDA_SAFE(cudaMemcpyAsync(d_s1_t1, h_s1_t1.data(), h_s1_t1.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+        CUDA_SAFE(cudaMemcpyAsync(d_s1_v2, h_s1_v2.data(), h_s1_v2.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+        CUDA_SAFE(cudaMemcpyAsync(d_d1_t2, h_d1_t2.data(), h_d1_t2.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+        CUDA_SAFE(cudaMemcpyAsync(d_d1_v2, h_d1_v2.data(), h_d1_v2.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+        CUDA_SAFE(cudaMemcpyAsync(d_d2_t2, h_d2_t2.data(), h_d2_t2.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+        CUDA_SAFE(cudaMemcpyAsync(d_d2_v2, h_d2_v2.data(), h_d2_v2.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+        double* d_evls[6] = {d_evl_h1, d_evl_h2, d_evl_h3, d_evl_p4, d_evl_p5, d_evl_p6};
+        for (int k = 0; k < 6; ++k) {
+            CUDA_SAFE(cudaMemcpyAsync(d_evls[k], h_evl[k].data(), max_evl_dim * sizeof(double), cudaMemcpyHostToDevice, stream));
+        }
+    } else {
+        std::vector<double> h_evl_h(max_evl_dim), h_evl_p(max_evl_dim);
+        fill_eigenvalues(h_evl_h.data(), max_evl_dim, -1.5, -0.1);
+        fill_eigenvalues(h_evl_p.data(), max_evl_dim, 0.5, 0.1);
+        gpu_fill(d_s1_t1, size_s1_t1, tc.seed + 1, stream);
+        gpu_fill(d_s1_v2, size_s1_v2, tc.seed + 2, stream);
+        gpu_fill(d_d1_t2, size_d1_t2, tc.seed + 3, stream);
+        gpu_fill(d_d1_v2, size_d1_v2, tc.seed + 4, stream);
+        gpu_fill(d_d2_t2, size_d2_t2, tc.seed + 5, stream);
+        gpu_fill(d_d2_v2, size_d2_v2, tc.seed + 6, stream);
+        CUDA_SAFE(cudaMemcpyAsync(d_evl_h1, h_evl_h.data(), max_evl_dim * sizeof(double), cudaMemcpyHostToDevice, stream));
+        CUDA_SAFE(cudaMemcpyAsync(d_evl_h2, h_evl_h.data(), max_evl_dim * sizeof(double), cudaMemcpyHostToDevice, stream));
+        CUDA_SAFE(cudaMemcpyAsync(d_evl_h3, h_evl_h.data(), max_evl_dim * sizeof(double), cudaMemcpyHostToDevice, stream));
+        CUDA_SAFE(cudaMemcpyAsync(d_evl_p4, h_evl_p.data(), max_evl_dim * sizeof(double), cudaMemcpyHostToDevice, stream));
+        CUDA_SAFE(cudaMemcpyAsync(d_evl_p5, h_evl_p.data(), max_evl_dim * sizeof(double), cudaMemcpyHostToDevice, stream));
+        CUDA_SAFE(cudaMemcpyAsync(d_evl_p6, h_evl_p.data(), max_evl_dim * sizeof(double), cudaMemcpyHostToDevice, stream));
+    }
     CUDA_SAFE(cudaStreamSynchronize(stream));
 
-    // Poison d_energies with NaN (0xFF bytes) before correctness warmup so unwritten blocks are caught
+    // Poison d_energies with NaN (0xFF bytes) before correctness launch so unwritten blocks fail finiteness
     CUDA_SAFE(cudaMemsetAsync(d_energies, 0xFF, numBlks * 2 * sizeof(double), stream));
-    CUDA_SAFE(cudaMemsetAsync(d_energies, 0, numBlks * 2 * sizeof(double), stream));
     launch_ccsd_t_kernel(
         stream, numBlks, tc.h3, tc.h2, tc.h1, tc.p6, tc.p5, tc.p4,
         d_s1_t1, d_s1_v2, d_d1_t2, d_d1_v2, d_d2_t2, d_d2_v2,
@@ -352,7 +490,7 @@ static TestResult run_test_case(int case_idx, const TestCase& tc, cudaStream_t s
         if (d_l2_flush && l2_flush_bytes > 0) {
             CUDA_SAFE(cudaMemsetAsync(d_l2_flush, rd & 0xFF, l2_flush_bytes, stream));
         }
-        CUDA_SAFE(cudaMemsetAsync(d_energies, 0, numBlks * 2 * sizeof(double), stream));
+        CUDA_SAFE(cudaMemsetAsync(d_energies, 0xFF, numBlks * 2 * sizeof(double), stream));
         CUDA_SAFE(cudaStreamSynchronize(stream));
 
         CUDA_SAFE(cudaEventRecord(ev_start, stream));
@@ -419,7 +557,7 @@ int main(int argc, char** argv) {
     bool all_correct = true;
     float total_kernel_ms = 0;
 
-    printf("\nRunning %d test cases (CCSD(T) tasks from real molecules + sparse/hetero):\n\n", NUM_TEST_CASES);
+    printf("\nRunning %d test cases (PySCF converged RHF-CCSD molecular & PubChem pharmaceutical systems):\n\n", NUM_TEST_CASES);
 
     for (int t = 0; t < NUM_TEST_CASES; t++) {
         printf("Test %d/%d: %s\n", t + 1, NUM_TEST_CASES, TEST_CASES[t].name);

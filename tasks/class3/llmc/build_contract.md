@@ -103,7 +103,7 @@ bash run.sh \
   --val-bin <PATH> \
   --steps 20 \
   --batch-size 16 \
-  --seq-len 256 \
+  --seq-len 1024 \
   --learning-rate 3e-4 \
   --val-every 10 \
   --seed 1337 \
@@ -111,7 +111,8 @@ bash run.sh \
   --overfit-single-batch 1
 ```
 
-from the `generated_project/` directory.
+from the `generated_project/` directory (as well as multi-shape generalization
+invocations such as `--batch-size 32 --seq-len 512`).
 
 Requirements:
 

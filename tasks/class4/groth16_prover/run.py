@@ -5,8 +5,9 @@ Groth16 ZK Prover Benchmark -- CUDA-Hercules Class 4
 Compiles candidate `solution.cu` into `libgroth16_solution.so` (implementing
 `groth16_api.h`), checks static/symbol anti-cheat rules, and verifies exact
 BN254 quotient polynomial H(x) + blinded Groth16 proof (pi_A, pi_B, pi_C)
-bit-for-bit against the Icicle cryptographic reference across 2^18..2^22 R1CS
-constraints.
+bit-for-bit against the Icicle cryptographic reference across authentic PSE
+Ethereum Foundation Semaphore v4 `.zkey` R1CS/SRS circuits (`2^13`, `2^14`)
+and expanded `2^19..2^21` (2.10M-constraint) circuits.
 """
 
 import argparse
@@ -22,9 +23,12 @@ TASK_DIR = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.join(TASK_DIR, "src")
 SOLUTION_CU = os.path.join(TASK_DIR, "solution.cu")
 
-ICICLE_SRC = os.path.abspath(os.path.join(TASK_DIR, "..", "..", "..", "reference_sources", "icicle"))
+REPO_ROOT = os.environ.get("CUDA_HERCULES_ROOT") or os.path.abspath(
+    os.path.join(TASK_DIR, "..", "..", "..")
+)
+ICICLE_SRC = os.path.join(REPO_ROOT, "reference_sources", "icicle")
 ICICLE_LIB = os.path.join(ICICLE_SRC, "build")
-CUDA_BACKEND = os.path.abspath(os.path.join(TASK_DIR, "..", "..", "class3", "icicle_zk", "cuda_backend"))
+CUDA_BACKEND = os.path.join(REPO_ROOT, "tasks", "class3", "icicle_zk", "cuda_backend")
 CUDA_DEVICE = os.environ.get("CUDA_VISIBLE_DEVICES", "")
 
 FORBIDDEN_PATTERNS = [
@@ -112,7 +116,7 @@ def build_bench(build_dir: str) -> str:
     print("Building groth16_bench...", flush=True)
     os.makedirs(build_dir, exist_ok=True)
     subprocess.check_call(
-        ["cmake", SRC_DIR],
+        ["cmake", SRC_DIR, f"-DICICLE_SRC_DIR={ICICLE_SRC}"],
         cwd=build_dir,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
@@ -199,6 +203,30 @@ def check_and_build_solution(sol_cu: str, out_so: str, support_dir: str) -> tupl
     return True, ""
 
 
+def ensure_zkey_data() -> None:
+    data_root = os.environ.get("HERCULES_DATA_DIR") or os.path.join(REPO_ROOT, "data")
+    sem20 = os.path.join(data_root, "zk", "semaphore_20_zkey.zkey")
+    sem32 = os.path.join(data_root, "zk", "semaphore_32_zkey.zkey")
+    if (
+        os.path.isfile(sem20)
+        and os.path.getsize(sem20) > 100_000
+        and os.path.isfile(sem32)
+        and os.path.getsize(sem32) > 100_000
+    ):
+        return
+    if os.environ.get("KH_OFFLINE_FALLBACK") == "1":
+        return
+    prep_script = os.path.join(REPO_ROOT, "scripts", "prepare_zk_data.py")
+    if os.path.isfile(prep_script):
+        try:
+            subprocess.check_call([sys.executable, prep_script])
+        except Exception as exc:
+            print(
+                f"Warning: prepare_zk_data.py failed ({exc}); harness will use deterministic SRS fallback.",
+                file=sys.stderr,
+            )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Groth16 Prover Class 4 benchmark")
     parser.add_argument("--solution", default=SOLUTION_CU, help="Path to candidate solution.cu")
@@ -207,9 +235,10 @@ def main() -> int:
         action="store_true",
         help="Run only the Icicle cryptographic reference without evaluating solution.cu",
     )
-    parser.add_argument("--max-log-n", type=int, default=22, help="Max circuit log2(constraints)")
+    parser.add_argument("--max-log-n", type=int, default=21, help="Max circuit log2(constraints)")
     args = parser.parse_args()
 
+    ensure_zkey_data()
     build_icicle()
 
     work_tmp = tempfile.mkdtemp(prefix="kh_groth16_run_")

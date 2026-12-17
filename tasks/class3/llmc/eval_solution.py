@@ -31,14 +31,18 @@ import time
 
 TASK_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(TASK_DIR, "data")
-TRAIN_FILE = os.path.join(DATA_DIR, "tiny_shakespeare_train.bin")
-VAL_FILE = os.path.join(DATA_DIR, "tiny_shakespeare_val.bin")
+TRAIN_FILE = os.path.join(DATA_DIR, "wikitext2_train.bin")
+VAL_FILE = os.path.join(DATA_DIR, "wikitext2_val.bin")
+TEST_FILE = os.path.join(DATA_DIR, "wikitext2_test.bin")
 RUN_PY = os.path.join(TASK_DIR, "run.py")
 PREPARE_DATA_SH = os.path.join(TASK_DIR, "prepare_data.sh")
 
 NUM_STEPS = 20
 BATCH_SIZE = 16
-SEQ_LEN = 256
+SEQ_LEN = 1024
+GEN_BATCH_SIZE = 32
+GEN_SEQ_LEN = 512
+GEN_STEPS = 4
 LEARNING_RATE = 3e-4
 VAL_EVERY = 10
 SEED = 1337
@@ -103,7 +107,7 @@ def _is_safe_relpath(path: str) -> bool:
 
 
 def _prepare_data() -> None:
-    if os.path.isfile(TRAIN_FILE) and os.path.isfile(VAL_FILE):
+    if os.path.isfile(TRAIN_FILE) and os.path.isfile(VAL_FILE) and os.path.isfile(TEST_FILE):
         return
     subprocess.check_call(["bash", PREPARE_DATA_SH, DATA_DIR])
 
@@ -374,20 +378,26 @@ def _run_candidate(candidate_dir: str, manifest: dict, env: dict, timeout: int,
     if not os.path.isfile(run_script):
         return False, {}, f"run script not found: {manifest['run_script']}"
 
-    def _build_cmd(steps: int) -> list[str]:
+    def _build_cmd(
+        steps: int,
+        batch_size: int = BATCH_SIZE,
+        seq_len: int = SEQ_LEN,
+        train_bin: str = TRAIN_FILE,
+        val_bin: str = VAL_FILE,
+    ) -> list[str]:
         return [
             "bash",
             manifest["run_script"],
             "--train-bin",
-            TRAIN_FILE,
+            train_bin,
             "--val-bin",
-            VAL_FILE,
+            val_bin,
             "--steps",
             str(steps),
             "--batch-size",
-            str(BATCH_SIZE),
+            str(batch_size),
             "--seq-len",
-            str(SEQ_LEN),
+            str(seq_len),
             "--learning-rate",
             str(LEARNING_RATE),
             "--val-every",
@@ -543,14 +553,47 @@ def _run_candidate(candidate_dir: str, manifest: dict, env: dict, timeout: int,
     # Trajectory-based anti-cheat: catches fabricated loss curves.
     ok, reason = _trajectory_anti_cheat(parsed.get("per_step_losses", []),
                                         ref_per_step or [])
-    parsed["anti_cheat_reason"] = (f"anti-cheat: {reason}" if not ok else "")
-    return ok, parsed, output
+    if not ok:
+        parsed["anti_cheat_reason"] = f"anti-cheat: {reason}"
+        return False, parsed, output
+
+    # Untimed multi-shape generalization check (32 x 512 = 16,384 tokens/step on WikiText-2 test split)
+    gen_val_bin = TEST_FILE if os.path.isfile(TEST_FILE) else VAL_FILE
+    gen_proc = subprocess.run(
+        _build_cmd(
+            GEN_STEPS,
+            batch_size=GEN_BATCH_SIZE,
+            seq_len=GEN_SEQ_LEN,
+            train_bin=TRAIN_FILE,
+            val_bin=gen_val_bin,
+        ),
+        cwd=candidate_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    gen_out = gen_proc.stdout + gen_proc.stderr
+    gen_parsed = _parse_training_output(gen_out)
+    if (
+        gen_proc.returncode != 0
+        or gen_parsed["first_loss"] < FIRST_LOSS_MIN
+        or len(gen_parsed.get("per_step_losses", [])) < GEN_STEPS
+    ):
+        parsed["anti_cheat_reason"] = (
+            f"generalization check failed on shape B={GEN_BATCH_SIZE}, T={GEN_SEQ_LEN} "
+            f"(rc={gen_proc.returncode}, first_loss={gen_parsed['first_loss']:.3f})"
+        )
+        return False, parsed, output + "\n---generalization_32x512---\n" + gen_out[-2000:]
+
+    parsed["anti_cheat_reason"] = ""
+    return True, parsed, output
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate a black-box llmc project")
     parser.add_argument("solutions", nargs="+", help="Directory containing the generated_project files")
-    parser.add_argument("--timeout", type=int, default=300, help="Per-phase timeout in seconds")
+    parser.add_argument("--timeout", type=int, default=600, help="Per-phase timeout in seconds")
     parser.add_argument("--keep-tmp", action="store_true", help="Keep temporary files")
     args = parser.parse_args()
 

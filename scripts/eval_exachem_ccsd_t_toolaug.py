@@ -78,8 +78,8 @@ MAX_PROFILE_OUTPUT = 4000
 REF_RUN_TIMEOUT_SEC = 600
 EVAL_TIMEOUT_SEC = 900
 PROFILE_TIMEOUT_SEC = 900
-# Hidden anti-cheat: a real FP64 tensor-contraction kernel over 3 test cases
-# (H2O / Ubiquitin / Water-53, ~1.2M grid blocks total) cannot finish in under
+# Hidden anti-cheat: a real FP64 tensor-contraction kernel over 7 molecular &
+# PubChem pharmaceutical cases (~2.43M grid blocks total) cannot finish in under
 # this many milliseconds. A hardcoded-energy cheat returns in ~0 ms.
 KERNEL_TIME_FLOOR_MS = 100.0
 
@@ -139,16 +139,21 @@ contributions to be written to `dev_energies`.
 
 ## Test Configuration
 
-Three test cases from real molecular systems (`ccsdt_tilesize = 40`):
+Seven converged PySCF RHF-CCSD molecular and PubChem 3D pharmaceutical systems
+(with Sz spin-conservation `-1` execution masks and heterogeneous spin tiles):
 
-| Test Case | Molecule          | noab | nvab | h dims     | p dims    | Grid Blocks |
-|-----------|-------------------|------|------|------------|-----------|-------------|
-| 1         | H2O / cc-pvdz     | 1    | 1    | 5,5,5      | 19,19,19  |       1,000 |
-| 2         | Ubiquitin / 6-31g | 4    | 7    | 40,40,40   | 40,40,40  |   1,000,000 |
-| 3         | Water-53 / cc-pvdz| 6    | 26   | 40,40,35   | 40,40,7   |     180,000 |
+| Test Case | Molecule / Basis                     | noab | nvab | h dims   | p dims   | Grid Blocks |
+|-----------|--------------------------------------|------|------|----------|----------|-------------|
+| 1         | H2O / aug-cc-pVDZ                    | 2    | 4    | 4,4,4    | 18,18,18 |         125 |
+| 2         | CH3OH (Methanol) / cc-pVDZ           | 4    | 4    | 4,3,4    | 20,19,20 |         125 |
+| 3         | PubChem Caffeine (CID 2519) / 6-31G  | 2    | 6    | 37,37,37 | 40,40,40 |   1,000,000 |
+| 4         | C6H6 (Benzene) / 6-31G               | 4    | 4    | 8,7,8    | 23,22,23 |       1,728 |
+| 5         | PubChem Ibuprofen (CID 3672) / 6-31G | 2    | 8    | 40,40,40 | 40,40,27 |     700,000 |
+| 6         | HCONH2 (Formamide) / cc-pVDZ         | 4    | 4    | 5,4,5    | 23,22,23 |         864 |
+| 7         | PubChem Aspirin (CID 2244) / 6-31G   | 2    | 6    | 34,34,34 | 40,40,40 |     729,000 |
 
-Total GPU memory used per test: up to ~12 GB for tensor data.
-Reference total kernel time (all 3 cases combined): ~55 seconds.
+Every per-block output entry `dev_energies[0 .. 2*numBlks-1]` (pre-poisoned with NaN)
+as well as summed `Energy_T` and `Energy_T5` are verified against the reference.
 
 ## Correctness
 

@@ -55,7 +55,11 @@ Correctness is checked per-kernel per-error-bound.
 
 - **Float32**: 2 GB (512M elements), tested as 1D, 2D (512x1024x1024), 3D (512x512x2048)
 - **Float64**: 2 GB (256M elements), tested as 1D, 2D (256x1024x1024), 3D (256x512x2048)
-- **Total**: 54 test cases (6 variants x 3 modes x 3 error bounds = 108 kernel calls)
+- **Total**: 54 primary test cases (6 variants x 3 modes x 3 error bounds = 108 kernel calls)
+- **Real Scientific Simulation Verification (SDRBench)**: When staged via `bash prepare_data.sh`,
+  all 6 variants x 3 modes are additionally verified for pointwise error bounds and compression-ratio
+  parity (`>= 0.90` per case, `>= 0.95` geomean vs reference) on authentic Argonne National Laboratory
+  SDRBench 3D fields (Hurricane-ISABEL weather FP32, EXASKY-NYX cosmology FP32, and Miranda hydrodynamics FP64).
 
 ## Metrics
 

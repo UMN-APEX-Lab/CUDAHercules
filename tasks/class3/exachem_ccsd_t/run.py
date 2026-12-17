@@ -130,8 +130,44 @@ def compare_all_energies(ref_t, ref_t5, sol_t, sol_t5):
     return True
 
 
+REQUIRED_EXABIN_FILES = (
+    "H2O_aug_cc_pvdz.exabin",
+    "CH3OH_cc_pvdz.exabin",
+    "PubChem_Caffeine_6_31g.exabin",
+    "C6H6_6_31g.exabin",
+    "PubChem_Ibuprofen_6_31g.exabin",
+    "HCONH2_cc_pvdz.exabin",
+    "PubChem_Aspirin_6_31g.exabin",
+)
+
+
+def ensure_exabin_datasets():
+    """Prepare PySCF .exabin molecular datasets if missing and preparation is available."""
+    cand_dirs = []
+    if os.environ.get("HERCULES_DATA_DIR"):
+        cand_dirs.append(os.path.join(os.environ["HERCULES_DATA_DIR"], "exachem"))
+    cand_dirs.append(os.path.join(TASK_DIR, "data"))
+
+    for d in cand_dirs:
+        if all(os.path.isfile(os.path.join(d, f)) for f in REQUIRED_EXABIN_FILES):
+            return
+
+    if os.environ.get("KH_OFFLINE_FALLBACK") == "1":
+        return
+
+    prep_py = os.path.join(TASK_DIR, "prepare_data.py")
+    if os.path.isfile(prep_py):
+        print("Preparing ExaChem PySCF molecular & PubChem datasets...", flush=True)
+        rc, stdout, stderr = run_cmd([sys.executable, prep_py], cwd=TASK_DIR, timeout=600)
+        if rc != 0:
+            print("Warning: prepare_data.py did not complete; harness will use offline fallback for missing files.", file=sys.stderr)
+            if stderr:
+                print(stderr[-1000:], file=sys.stderr)
+
+
 def main():
     isolate_ref_sources = os.environ.get("KH_EXACHEM_STRIP_REF_AFTER_BUILD") == "1"
+    ensure_exabin_datasets()
 
     run_cmd(["make", "clean"], cwd=SRC_DIR)
 

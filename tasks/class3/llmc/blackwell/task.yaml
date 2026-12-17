@@ -18,7 +18,7 @@ hardware:
 runner:
   backend: class3_app
   workdir: tasks/class3/llmc
-  timeout_sec: 300
+  timeout_sec: 900
   env:
     CUDA_GENCODE: -gencode arch=compute_100a,code=sm_100a
   solution_files:

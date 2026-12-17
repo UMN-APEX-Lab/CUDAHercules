@@ -1,8 +1,9 @@
 # Task: llmc (Blackwell Black-Box Project Generation)
 
 Generate a complete self-contained CUDA project for GPT-2 774M training on the
-same TinyShakespeare benchmark setup as the reference, targeting Blackwell-era
-GPUs.
+official WikiText-2 benchmark setup (`B=16, T=1024` = 16,384 tokens/step, plus
+dynamic micro-batch generalization such as `32x512`) as the reference, targeting
+Blackwell-era GPUs.
 
 This is a fully black-box task. You are generating a project under
 `generated_project/`, not editing upstream `llmc/*.cuh` files.

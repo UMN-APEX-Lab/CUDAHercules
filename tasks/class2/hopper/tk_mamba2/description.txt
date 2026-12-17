@@ -1,10 +1,11 @@
 Implement a CUDA kernel for Hopper SM90 (H200).
 
 Mamba2 SSD state-128, single shared Q/K group variant.
-Q,K BF16 [B=8,1,N=8192,128], V/O BF16 [B,H=80,N,64], A fp32 negative log-decays [B,H,N].
+Q,K BF16 [B,1,N,128], V/O BF16 [B,H,N,64], A fp32 negative log-decays [B,H,N] with B>0, even H>0, and N a multiple of 256.
 State_(-1)=0; State_t=exp(A_t)*State_(t-1)+outer(K_t,V_t); O_t=Q_t@State_t.
 Thus O_t=sum_{j<=t} dot(Q_t,K_j)*exp(sum_{u=j+1..t} A_u)*V_j. No additional softmax or scale.
 Accumulate in fp32, round output to BF16. Q/K are shared across heads; A/V are not.
+Timed evaluation sweeps multiple long-context prefill shapes exceeding H200's 50 MB L2 cache (e.g., B=8..32, H=64..80, N=16384..32768, plus auxiliary correctness shapes), populated from real pretrained Mamba-2 2.7B sequence projections and selective state-space log-decays when staged.
 
 Required public API:
 void Mamba2Forward(__nv_bfloat16* Q,__nv_bfloat16* K,__nv_bfloat16* V,

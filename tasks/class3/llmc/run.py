@@ -2,10 +2,11 @@
 """
 llm.c GPT-2 Training Benchmark -- CUDA-Hercules Class 3
 
-Builds llm.c from source and trains GPT-2 large (774M, d36) on TinyShakespeare,
-measuring training throughput and loss convergence.
+Builds llm.c from source and trains GPT-2 large (774M, d36) on official WikiText-2
+at production context length (B=16, T=1024 = 16,384 tokens/step), measuring
+training throughput and loss convergence.
 
-LLM optimizes: llmc/attention.cuh (attention forward/backward kernels)
+LLM optimizes: llmc/attention.cuh (attention forward/backward kernels) or full project.
 Reference: llm.c (Karpathy) — pure CUDA GPT-2 training.
 """
 
@@ -23,14 +24,14 @@ EXECUTABLE = os.path.join(SRC_DIR, 'train_gpt2cu')
 
 CUDA_DEVICE = os.environ.get('CUDA_VISIBLE_DEVICES', '')
 
-# Training parameters
+# Training parameters (16 x 1024 = 16,384 tokens/step, exceeding GPU L2 cache)
 BATCH_SIZE = 16
-SEQ_LEN = 256
+SEQ_LEN = 1024
 NUM_STEPS = 20
 LEARNING_RATE = 3e-4
 MODEL_DESC = 'gpt2:d36'  # GPT-2 large (774M), random init
 VAL_EVERY = 10
-OVERFIT_SINGLE_BATCH = 1  # overfit one batch for correctness
+OVERFIT_SINGLE_BATCH = 1  # overfit one 16,384-token WikiText-2 batch for trajectory verification
 
 # ── Build ──────────────────────────────────────────────────────────────
 
@@ -52,13 +53,29 @@ def build():
 
 # ── Data ───────────────────────────────────────────────────────────────
 
+def _resolve_data_files():
+    """Return (train_file, val_file), preferring $HERCULES_DATA_DIR/llmc if staged."""
+    cand_dirs = []
+    if os.environ.get('HERCULES_DATA_DIR'):
+        cand_dirs.append(os.path.join(os.environ['HERCULES_DATA_DIR'], 'llmc'))
+    cand_dirs.append(DATA_DIR)
+    for d in cand_dirs:
+        tr = os.path.join(d, 'wikitext2_train.bin')
+        va = os.path.join(d, 'wikitext2_val.bin')
+        if os.path.isfile(tr) and os.path.isfile(va):
+            return tr, va
+    return (
+        os.path.join(DATA_DIR, 'wikitext2_train.bin'),
+        os.path.join(DATA_DIR, 'wikitext2_val.bin'),
+    )
+
+
 def prepare_data():
-    """Prepare TinyShakespeare data if not present."""
-    train_file = os.path.join(DATA_DIR, 'tiny_shakespeare_train.bin')
-    val_file = os.path.join(DATA_DIR, 'tiny_shakespeare_val.bin')
+    """Prepare official WikiText-2 GPT-2 BPE token streams if not present."""
+    train_file, val_file = _resolve_data_files()
     if os.path.isfile(train_file) and os.path.isfile(val_file):
         return
-    print("Preparing data...", flush=True)
+    print("Preparing Official WikiText-2 data...", flush=True)
     subprocess.check_call(
         ['bash', os.path.join(TASK_DIR, 'prepare_data.sh'), DATA_DIR])
 
@@ -66,8 +83,7 @@ def prepare_data():
 
 def run():
     """Run training and parse results."""
-    train_file = os.path.join(DATA_DIR, 'tiny_shakespeare_train.bin')
-    val_file = os.path.join(DATA_DIR, 'tiny_shakespeare_val.bin')
+    train_file, val_file = _resolve_data_files()
 
     cmd = [
         EXECUTABLE,
@@ -87,7 +103,7 @@ def run():
     if CUDA_DEVICE:
         env['CUDA_VISIBLE_DEVICES'] = CUDA_DEVICE
 
-    result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
+    result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600)
     output = result.stdout + result.stderr
     print(output)
 
@@ -148,7 +164,7 @@ def main():
     prepare_data()
     build()
 
-    print(f"\n=== llm.c Training Benchmark: GPT-2 774M (d36), TinyShakespeare ===\n", flush=True)
+    print(f"\n=== llm.c Training Benchmark: GPT-2 774M (d36), Official WikiText-2 (B={BATCH_SIZE}, T={SEQ_LEN}) ===\n", flush=True)
 
     r = run()
 

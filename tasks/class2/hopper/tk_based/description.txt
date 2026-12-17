@@ -1,9 +1,9 @@
 Implement a CUDA kernel for Hopper SM90 (H200).
 
 Based Taylor linear attention (unnormalized), BF16 contiguous inputs/output.
-Q,K [B=8,H=32,N=8192,16], V/O [B,H,N,64]. For j<=i let x=dot(Q_i,K_j)/sqrt(16).
+Q,K [B,H,N,16], V/O [B,H,N,64] with B>0, even H>0, and N a multiple of 256. For j<=i let x=dot(Q_i,K_j)/sqrt(16).
 O_i=sum_{j<=i}(1+x+x*x/2)*V_j. There is no denominator or softmax; include the constant, linear and quadratic terms.
-Accumulate in fp32 and round output to BF16. Inputs are generated independently for every batch/head.
+Accumulate in fp32 and round output to BF16. Timed evaluation sweeps multiple long-context prefill shapes exceeding H200's 50 MB L2 cache (e.g., B=8..24, H=32, N=16384..32768, plus auxiliary correctness shapes), populated from real pretrained sequence model projections when staged.
 
 Required public API:
 void BasedLinearAttention(

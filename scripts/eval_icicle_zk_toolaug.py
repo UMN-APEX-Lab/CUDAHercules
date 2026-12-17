@@ -86,8 +86,8 @@ prime scalar field, G1 over E/Fp). Your code is compiled into a shared library
 and loaded via dlopen by the benchmark.
 
 Operations:
-  - NTT forward on BN254 scalar field. Sizes: 2^16, 2^18, 2^20, 2^22, 2^24.
-  - MSM on BN254 G1. Sizes: 2^14, 2^16, 2^18, 2^20, 2^22.
+  - NTT forward on BN254 scalar field. Sizes: 2^15, 2^17, 2^19, 2^21, 2^23.
+  - MSM on BN254 G1 (seeded from authentic PSE Semaphore v4 ceremony SRS `.zkey` points and realistic R1CS witness scalars including zeros, `{1, r-1}` selectors, small-integer wires, and repeated witness collisions). Sizes: 2^13, 2^15, 2^17, 2^19, 2^21.
 
 Correctness is checked against a CPU reference bit-for-bit. Performance is
 compared against Icicle's reference CUDA backend.

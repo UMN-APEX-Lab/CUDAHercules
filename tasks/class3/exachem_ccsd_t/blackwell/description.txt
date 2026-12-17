@@ -94,16 +94,22 @@ cd .. && python run.py  # Full benchmark: build, run, compare, time
 
 ## Test Configuration
 
-Three test cases from real molecular systems (ccsdt_tilesize=40):
+Seven converged PySCF RHF-CCSD spin-orbital molecular and PubChem 3D pharmaceutical systems
+(`python3 prepare_data.py` stages `.exabin` tensors with authentic Sz spin-conservation `-1`
+execution masks and heterogeneous spin-tile dimensions):
 
-| Test Case | Molecule | noab | nvab | h dims | p dims | Grid Blocks |
-|-----------|----------|------|------|--------|--------|-------------|
-| 1 | H2O / cc-pvdz | 1 | 1 | 5,5,5 | 19,19,19 | 1,000 |
-| 2 | Ubiquitin / 6-31g | 4 | 7 | 40,40,40 | 40,40,40 | 1,000,000 |
-| 3 | Water-53 / cc-pvdz | 6 | 26 | 40,40,35 | 40,40,7 | 180,000 |
+| Test Case | Molecule / Basis | noab | nvab | h dims | p dims | Grid Blocks |
+|-----------|------------------|------|------|--------|--------|-------------|
+| 1 | H2O / aug-cc-pVDZ | 2 | 4 | 4,4,4 | 18,18,18 | 125 |
+| 2 | CH3OH (Methanol) / cc-pVDZ | 4 | 4 | 4,3,4 | 20,19,20 | 125 |
+| 3 | PubChem Caffeine (CID 2519) / 6-31G | 2 | 6 | 37,37,37 | 40,40,40 | 1,000,000 |
+| 4 | C6H6 (Benzene) / 6-31G | 4 | 4 | 8,7,8 | 23,22,23 | 1,728 |
+| 5 | PubChem Ibuprofen (CID 3672) / 6-31G | 2 | 8 | 40,40,40 | 40,40,27 | 700,000 |
+| 6 | HCONH2 (Formamide) / cc-pVDZ | 4 | 4 | 5,4,5 | 23,22,23 | 864 |
+| 7 | PubChem Aspirin (CID 2244) / 6-31G | 2 | 6 | 34,34,34 | 40,40,40 | 729,000 |
 
-- Total GPU memory: up to ~12 GB for tensor data
-- Total kernel time (reference): ~55 seconds across all 3 test cases
+- Every per-block output entry `d_energies[0 .. 2*numBlks-1]` (pre-poisoned with NaN) and
+  total `Energy_T` / `Energy_T5` must match the reference within tolerance across all 7 cases.
 
 ## Reference
 

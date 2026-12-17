@@ -1,8 +1,9 @@
 Implement a CUDA kernel for Hopper SM90 (H200).
 
-Exponentially decayed causal linear attention, BF16 Q,K,V,O[B=4,H=32,N=16384,D=128], slopes positive fp32 [H].
+Exponentially decayed causal linear attention, BF16 Q,K,V,O[B,H,N,D=128], slopes positive fp32 [H], with B>0, even H>0, and N a multiple of 256.
 O_i=sum_{j<=i} exp(-slopes[h]*(i-j))*dot(Q_i,K_j)*V_j. No softmax, normalization or 1/sqrt(D) scale.
 Accumulate in fp32, round output to BF16. O is output-only even though the reference internally zeros its TMA-reduction destination.
+Timed evaluation sweeps multiple long-context prefill shapes exceeding H200's 50 MB L2 cache (e.g., B=4..16, H=32, N=16384..65536, plus auxiliary correctness shapes) with Lightning-Attention-2 geometric head decay slopes and real pretrained sequence projections when staged.
 
 Required public API:
 void LinearAttention(

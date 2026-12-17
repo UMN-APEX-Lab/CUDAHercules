@@ -155,6 +155,23 @@ def run_bench(device, ref_dir, backend_dir=None, custom_so=None, save_ref=False)
     }
 
 
+def ensure_zkey_data():
+    """Ensure PSE Ethereum Foundation Semaphore v4 .zkey ceremony SRS files are staged."""
+    repo_root = os.path.abspath(os.path.join(TASK_DIR, "..", "..", ".."))
+    data_root = os.environ.get("HERCULES_DATA_DIR") or os.path.join(repo_root, "data")
+    sem32 = os.path.join(data_root, "zk", "semaphore_32_zkey.zkey")
+    if os.path.isfile(sem32) and os.path.getsize(sem32) > 100_000:
+        return
+    if os.environ.get("KH_OFFLINE_FALLBACK") == "1":
+        return
+    prep_script = os.path.join(repo_root, "scripts", "prepare_zk_data.py")
+    if os.path.isfile(prep_script):
+        try:
+            subprocess.check_call([sys.executable, prep_script])
+        except Exception as exc:
+            print(f"Warning: prepare_zk_data.py failed ({exc}); harness will use deterministic SRS fallback.", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Icicle ZK benchmark")
     parser.add_argument(
@@ -164,6 +181,7 @@ def main():
     )
     args = parser.parse_args()
 
+    ensure_zkey_data()
     build_icicle()
     build_bench()
 

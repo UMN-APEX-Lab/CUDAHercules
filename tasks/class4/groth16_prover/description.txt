@@ -102,9 +102,12 @@ Given R1CS root-of-unity evaluations (`a_evals`, `b_evals`, `c_evals`), `coset_g
 
 ## Test Circuit
 
-A standard benchmark circuit (e.g., Poseidon hash or SHA256 over BN254)
-with ~2^22 constraints. The circuit, trusted setup, and test witness are
-provided as binary files.
+Production PSE Ethereum Foundation Semaphore v4 `.zkey` circuits over BN254
+(`semaphore_20_zkey.zkey` at `2^13` and `semaphore_32_zkey.zkey` at `2^14` for
+exact R1CS + Montgomery ceremony SRS verification, homomorphically expanded across
+`2^19`, `2^20`, and `2^21` = `2.10M` constraints for GPU performance timing).
+Run `bash prepare_data.sh` (or `python scripts/prepare_zk_data.py`) to fetch the
+official PSE `.zkey` files.
 
 ## Metrics
 

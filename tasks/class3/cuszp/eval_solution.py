@@ -81,6 +81,65 @@ KERNEL_RE = re.compile(
 )
 
 
+REGIME_RE = re.compile(
+    r"REGIME\s+(\S+)\s+(\S+)\s+(\S+):\s+"
+    r"correct=(\d+)\s+"
+    r"errors=(-?\d+)\s+"
+    r"max_error=([0-9.eE+\-infINFnanNAN]+)\s+"
+    r"eb=([0-9.eE+\-]+)\s+"
+    r"cmp_bytes=(\d+)\s+"
+    r"cmp_ms=([0-9.]+)\s+"
+    r"dec_ms=([0-9.]+)\s+"
+    r"ratio=([0-9.]+)"
+)
+
+SDRBENCH_REQUIRED_FILES = (
+    "100x500x500/CLOUDf48.bin.f32",
+    "100x500x500/Pf48.bin.f32",
+    "SDRBENCH-EXASKY-NYX-512x512x512/temperature.f32",
+    "SDRBENCH-EXASKY-NYX-512x512x512/baryon_density.f32",
+    "SDRBENCH-Miranda-256x384x384/pressure.d64",
+    "SDRBENCH-Miranda-256x384x384/density.d64",
+    "SDRBENCH-Miranda-256x384x384/velocityx.d64",
+)
+
+
+def _find_sdrbench_root() -> str:
+    repo_root = os.path.abspath(os.path.join(TASK_DIR, "..", "..", ".."))
+    cand_dirs = []
+    if os.environ.get("HERCULES_DATA_DIR"):
+        cand_dirs.append(os.path.join(os.environ["HERCULES_DATA_DIR"], "sdrbench"))
+    cand_dirs.append(os.path.join(repo_root, "data", "sdrbench"))
+    for d in cand_dirs:
+        if all(os.path.isfile(os.path.join(d, rel)) for rel in SDRBENCH_REQUIRED_FILES):
+            return d
+    return ""
+
+
+def parse_regime_results(output: str) -> dict:
+    """Parse per-regime real SDRBench output lines into a dict compatible with _check_ratio_parity."""
+    regimes = {}
+    for m in REGIME_RE.finditer(output):
+        regime = m.group(1)
+        variant = m.group(2)
+        mode = m.group(3)
+        key = f"{regime}_{variant}_{mode}"
+        regimes[key] = {
+            "regime": regime,
+            "variant": variant,
+            "mode": mode,
+            "correct": int(m.group(4)) == 1,
+            "error_count": int(m.group(5)),
+            "max_error": float(m.group(6)),
+            "error_bound": float(m.group(7)),
+            "compressed_bytes": int(m.group(8)),
+            "compress_ms": float(m.group(9)),
+            "decompress_ms": float(m.group(10)),
+            "compression_ratio": float(m.group(11)),
+        }
+    return regimes
+
+
 def parse_kernel_results(output: str) -> dict:
     """Parse per-kernel structured output lines into a dict."""
     kernels = {}
@@ -161,6 +220,22 @@ def _build_and_run_tree(sol_files: dict[str, str], timeout: int, prefix: str):
         return tmp_dir, True, -9, f"Execution timed out ({timeout}s)"
 
     output = (proc.stdout or "") + (proc.stderr or "")
+    sdr_root = _find_sdrbench_root()
+    regime_exe = os.path.join(build_dir, "cuSZp_regime_check")
+    if proc.returncode == 0 and sdr_root and os.path.isfile(regime_exe):
+        try:
+            reg_proc = subprocess.run(
+                [regime_exe, "--sdr-root", sdr_root],
+                capture_output=True,
+                text=True,
+                env=os.environ.copy(),
+                timeout=timeout,
+            )
+            output += "\n" + (reg_proc.stdout or "") + (reg_proc.stderr or "")
+            if reg_proc.returncode != 0:
+                return tmp_dir, True, reg_proc.returncode, output
+        except subprocess.TimeoutExpired:
+            return tmp_dir, True, -9, f"SDRBench regime execution timed out ({timeout}s)"
     return tmp_dir, True, proc.returncode, output
 
 
@@ -282,6 +357,7 @@ def main():
             sys.exit(1)
 
         kernels = parse_kernel_results(output)
+        regimes = parse_regime_results(output)
 
         all_correct = (rc == 0) and (len(replaced_variants) == len(SOLUTION_FILES))
         total_kernel_ms = 0.0
@@ -296,6 +372,10 @@ def main():
                     num_passed += 1
                 else:
                     all_correct = False
+
+        for key, rg in regimes.items():
+            if rg["variant"] in replaced_variants and not rg["correct"]:
+                all_correct = False
 
         if num_tested == 0:
             all_correct = False
@@ -334,6 +414,18 @@ def main():
                     )
                     if not ratio_parity_ok:
                         all_correct = False
+
+                    ref_regimes = parse_regime_results(ref_out)
+                    if ref_regimes:
+                        reg_ok, reg_min_p, reg_geo_p, reg_fails = _check_ratio_parity(
+                            regimes, ref_regimes, replaced_variants
+                        )
+                        if not reg_ok:
+                            ratio_parity_ok = False
+                            all_correct = False
+                            ratio_failures.extend(f"[SDRBench] {msg}" for msg in reg_fails)
+                        if reg_min_p > 0 and min_ratio_parity > 0:
+                            min_ratio_parity = min(min_ratio_parity, reg_min_p)
 
                     variant_sps = []
                     for v in sorted(replaced_variants):

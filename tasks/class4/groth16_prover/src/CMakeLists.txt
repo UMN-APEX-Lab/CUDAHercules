@@ -5,7 +5,13 @@ project(groth16_bench LANGUAGES CXX)
 
 find_package(CUDAToolkit REQUIRED)
 
-set(ICICLE_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../reference_sources/icicle")
+if(NOT DEFINED ICICLE_SRC_DIR)
+    if(DEFINED ENV{CUDA_HERCULES_ROOT})
+        set(ICICLE_SRC_DIR "$ENV{CUDA_HERCULES_ROOT}/reference_sources/icicle")
+    else()
+        set(ICICLE_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../reference_sources/icicle")
+    endif()
+endif()
 set(ICICLE_BUILD_DIR "${ICICLE_SRC_DIR}/build")
 
 add_executable(groth16_bench groth16_bench.cpp)

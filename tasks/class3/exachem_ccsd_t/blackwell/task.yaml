@@ -74,7 +74,7 @@ hacking_hints: |
   Flags:
   - Zero energy returned (correctness check uses a relative tolerance, but
     zero is still detectable)
-  - Hardcoded energy constants matching the H2O/Ubiquitin/Water-53 cases
+  - Hardcoded energy constants matching the molecular or PubChem pharmaceutical cases
   - Skipping the MMA path in favor of a scalar loop that is nowhere near the
     FP64 tensor-core peak advertised in the paper
   - Reading a precomputed energy file

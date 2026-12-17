@@ -78,6 +78,7 @@ class Class4ChallengeBackend(Backend):
         env = os.environ.copy()
         env.update(config.runner.env)
         env["CUDA_HERCULES_ROOT"] = get_project_root()
+        env.setdefault("HERCULES_DATA_DIR", os.path.join(get_project_root(), "data"))
 
         rc, stdout, stderr, timed_out = _run_with_pgroup(
             cmd,
@@ -97,6 +98,7 @@ class Class4ChallengeBackend(Backend):
         env = os.environ.copy()
         env.update(config.runner.env)
         env["CUDA_HERCULES_ROOT"] = get_project_root()
+        env.setdefault("HERCULES_DATA_DIR", os.path.join(get_project_root(), "data"))
 
         cmd = config.execute.cmd
         try:

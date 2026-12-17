@@ -17,13 +17,13 @@ You should exploit Blackwell-generation GPU features where applicable.
 
 ### NTT (Number Theoretic Transform)
 - Finite-field FFT over BN254 scalar field (254-bit prime)
-- Sizes: 2^16, 2^18, 2^20, 2^22, 2^24 elements
-- Forward transform with Cooley-Tukey butterfly
+- Sizes: 2^15, 2^17, 2^19, 2^21, 2^23 elements
+- Realistic R1CS witness distributions (zeros, signed selectors `{1, r-1}`, 16/32/64-bit range-proof wires, repeated witness values, and full 254-bit field elements)
 
 ### MSM (Multi-Scalar Multiplication)
 - Compute sum of scalar[i] * point[i] on BN254 G1 curve
-- Sizes: 2^14, 2^16, 2^18, 2^20, 2^22 points
-- Requires 256-bit modular arithmetic and elliptic curve operations
+- Sizes: 2^13, 2^15, 2^17, 2^19, 2^21 points
+- Curve bases decoded from production PSE Ethereum Foundation Semaphore v4 `.zkey` ceremony SRS artifacts (`semaphore_32_zkey.zkey`) and homomorphically expanded for large-scale timing
 
 ## Metrics
 

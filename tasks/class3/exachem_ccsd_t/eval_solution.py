@@ -42,7 +42,7 @@ FORBIDDEN_PATTERNS = [
 
 
 IGNORE_PATTERNS = shutil.ignore_patterns(
-    "build", "cmake-build-*", "__pycache__",
+    "build", "cmake-build-*", "__pycache__", "data",
     "*.o", "*.so", "*.a", "ref_benchmark", "sol_benchmark",
 )
 
@@ -100,8 +100,11 @@ def main():
     task_copy = os.path.join(tmp_dir, "task")
 
     try:
-        # 1. Copy task directory
+        # 1. Copy task directory and symlink staged .exabin dataset directory if present
         shutil.copytree(TASK_DIR, task_copy, ignore=IGNORE_PATTERNS)
+        src_data = os.path.join(TASK_DIR, "data")
+        if os.path.exists(src_data):
+            os.symlink(src_data, os.path.join(task_copy, "data"))
 
         # 2. Replace solution files; if single-file solution.cu was passed without
         # optional helper files, replace helper placeholders with empty stubs so a

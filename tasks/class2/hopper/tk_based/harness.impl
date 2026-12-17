@@ -1,14 +1,19 @@
 #include "hopper_validation.cuh"
 #include <cuda_bf16.h>
 #include <algorithm>
-#include <vector>
-#include <iostream>
+#include <cstring>
 #include <fstream>
+#include <iostream>
 #include <string>
+#include <vector>
 #include "solution_api.h"
 #define KH_CHECK(call) do { auto err=(call); if(err!=cudaSuccess) {fprintf(stderr,"%s: %s\n",#call,cudaGetErrorString(err));exit(1);} } while(0)
+
+namespace {
+
 std::vector<void*> kh_buffers;
 std::vector<uint64_t> kh_buffer_sizes;
+
 template<class T> T* alloc_raw(size_t n, int seed, float scale=1, float bias=0, bool track=true) {
   T* ptr; KH_CHECK(cudaMalloc(&ptr,n*sizeof(T)));
   if(track) { kh_buffers.push_back(ptr); kh_buffer_sizes.push_back(n*sizeof(T)); }
@@ -20,6 +25,7 @@ template<class T> T* alloc_raw(size_t n, int seed, float scale=1, float bias=0, 
 template<class T> T* alloc(size_t n, int seed, float scale=1, float bias=0) {
   return alloc_raw<T>(n,seed,scale,bias,true);
 }
+
 template<class F> float measure(const char* name,F fn) {
   for(int i=0;i<3;++i) fn(); KH_CHECK(cudaDeviceSynchronize());
   void* cache=nullptr; KH_CHECK(cudaMalloc(&cache,128u<<20));
@@ -35,6 +41,7 @@ template<class F> float measure(const char* name,F fn) {
   KH_CHECK(cudaFree(cache));
   return best;
 }
+
 template<class FRef,class FSol> void measure_pair(FRef ref_fn,FSol sol_fn) {
   for(int i=0;i<3;++i) { ref_fn(); sol_fn(); }
   KH_CHECK(cudaDeviceSynchronize());
@@ -61,8 +68,181 @@ template<class FRef,class FSol> void measure_pair(FRef ref_fn,FSol sol_fn) {
   KH_CHECK(cudaEventDestroy(a)); KH_CHECK(cudaEventDestroy(b));
   KH_CHECK(cudaFree(cache));
 }
+
+struct RealMambaBankGPU {
+  int T_bank=0;
+  int H_bank=0;
+  bf16* d_Q=nullptr;
+  bf16* d_K=nullptr;
+  bf16* d_V=nullptr;
+  bool loaded=false;
+
+  bool try_load() {
+    std::vector<std::string> candidates;
+    if(const char* env_dir=std::getenv("HERCULES_DATA_DIR")) {
+      candidates.push_back(std::string(env_dir)+"/sequence_models/mamba2_2.7b_real_projections.bin");
+    }
+    candidates.push_back("../../../../data/sequence_models/mamba2_2.7b_real_projections.bin");
+    for(const auto& path:candidates) {
+      FILE* f=std::fopen(path.c_str(),"rb");
+      if(!f) continue;
+      char magic[4];
+      int32_t hdr[2];
+      if(std::fread(magic,1,4,f)!=4||std::memcmp(magic,"MMB2",4)!=0||std::fread(hdr,4,2,f)!=2) {
+        std::fclose(f);
+        continue;
+      }
+      T_bank=hdr[0];
+      H_bank=hdr[1];
+      if(T_bank<=0||H_bank<=0) { std::fclose(f); continue; }
+      size_t q_cnt=size_t(T_bank)*128;
+      size_t v_cnt=size_t(T_bank)*H_bank*64;
+      std::vector<uint16_t> hq(q_cnt),hk(q_cnt),hv(v_cnt);
+      bool ok=std::fread(hq.data(),2,q_cnt,f)==q_cnt &&
+              std::fread(hk.data(),2,q_cnt,f)==q_cnt &&
+              std::fread(hv.data(),2,v_cnt,f)==v_cnt;
+      std::fclose(f);
+      if(!ok) continue;
+      KH_CHECK(cudaMalloc(&d_Q,q_cnt*sizeof(bf16)));
+      KH_CHECK(cudaMalloc(&d_K,q_cnt*sizeof(bf16)));
+      KH_CHECK(cudaMalloc(&d_V,v_cnt*sizeof(bf16)));
+      KH_CHECK(cudaMemcpy(d_Q,hq.data(),q_cnt*2,cudaMemcpyHostToDevice));
+      KH_CHECK(cudaMemcpy(d_K,hk.data(),q_cnt*2,cudaMemcpyHostToDevice));
+      KH_CHECK(cudaMemcpy(d_V,hv.data(),v_cnt*2,cudaMemcpyHostToDevice));
+      loaded=true;
+      return true;
+    }
+    return false;
+  }
+
+  void release() {
+    if(d_Q) cudaFree(d_Q);
+    if(d_K) cudaFree(d_K);
+    if(d_V) cudaFree(d_V);
+    d_Q=d_K=d_V=nullptr;
+    loaded=false;
+  }
+};
+
+__global__ void kh_build_based_real_inputs_kernel(
+    const bf16* __restrict__ bank_Q,
+    const bf16* __restrict__ bank_K,
+    const bf16* __restrict__ bank_V,
+    int T_bank,int H_bank,
+    int corpus_start,int corpus_len,
+    bf16* __restrict__ out_Q,
+    bf16* __restrict__ out_K,
+    bf16* __restrict__ out_V,
+    int B,int H,int N) {
+  size_t tid=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+  size_t stride=size_t(gridDim.x)*blockDim.x;
+  size_t qk_tot=size_t(B)*H*N*16;
+  for(size_t idx=tid;idx<qk_tot;idx+=stride) {
+    int d=int(idx%16);
+    size_t bht=idx/16;
+    int t=int(bht%N);
+    size_t bh=bht/N;
+    int h=int(bh%H);
+    int b=int(bh/H);
+    int src_t=(corpus_start+((b*1031+t)%corpus_len))%T_bank;
+    int col=(h*16+d)&127;
+    out_Q[idx]=__float2bfloat16(tanhf(__bfloat162float(bank_Q[size_t(src_t)*128+col])*0.15f)*1.1f);
+    out_K[idx]=__float2bfloat16(tanhf(__bfloat162float(bank_K[size_t(src_t)*128+col])*0.15f)*1.1f);
+  }
+  size_t v_tot=size_t(B)*H*N*64;
+  for(size_t idx=tid;idx<v_tot;idx+=stride) {
+    int d=int(idx%64);
+    size_t bht=idx/64;
+    int t=int(bht%N);
+    size_t bh=bht/N;
+    int h=int(bh%H);
+    int b=int(bh/H);
+    int src_t=(corpus_start+((b*1031+t)%corpus_len))%T_bank;
+    int src_h=h%H_bank;
+    out_V[idx]=__float2bfloat16(__bfloat162float(bank_V[(size_t(src_t)*H_bank+src_h)*64+d])*0.15f);
+  }
+}
+
+__global__ void kh_build_based_fallback_inputs_kernel(
+    bf16* __restrict__ out_Q,
+    bf16* __restrict__ out_K,
+    bf16* __restrict__ out_V,
+    int B,int H,int N,uint32_t seed_base) {
+  size_t tid=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+  size_t stride=size_t(gridDim.x)*blockDim.x;
+  size_t qk_tot=size_t(B)*H*N*16;
+  for(size_t idx=tid;idx<qk_tot;idx+=stride) {
+    int d=int(idx%16);
+    float gain=(d%5==0)?1.6f:1.0f;
+    out_Q[idx]=__float2bfloat16(tanhf(kh_random(idx,seed_base+11u)*gain)*1.1f);
+    out_K[idx]=__float2bfloat16(tanhf(kh_random(idx,seed_base+23u)*gain)*1.1f);
+  }
+  size_t v_tot=size_t(B)*H*N*64;
+  for(size_t idx=tid;idx<v_tot;idx+=stride) {
+    out_V[idx]=__float2bfloat16(kh_random(idx,seed_base+37u)*0.20f);
+  }
+}
+
+__global__ void kh_compare_bf16_kernel(
+    const bf16* __restrict__ actual,
+    const bf16* __restrict__ expected,
+    size_t n,float atol,float rtol,
+    unsigned long long* bad_cnt,double* err2_out,double* mag2_out) {
+  double e2=0.0,m2=0.0;
+  unsigned long long bad=0;
+  size_t idx=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+  size_t stride=size_t(gridDim.x)*blockDim.x;
+  for(size_t i=idx;i<n;i+=stride) {
+    float x=__bfloat162float(actual[i]);
+    float y=__bfloat162float(expected[i]);
+    if(!isfinite(x)||!isfinite(y)||fabsf(x-y)>atol+rtol*fabsf(y)) bad++;
+    double d=double(x)-double(y);
+    e2+=d*d;
+    m2+=double(y)*double(y);
+  }
+  for(int off=16;off>0;off>>=1) {
+    e2+=__shfl_down_sync(0xffffffff,e2,off);
+    m2+=__shfl_down_sync(0xffffffff,m2,off);
+    bad+=__shfl_down_sync(0xffffffff,bad,off);
+  }
+  if((threadIdx.x&31)==0) {
+    if(bad) atomicAdd(bad_cnt,bad);
+    atomicAdd(err2_out,e2);
+    atomicAdd(mag2_out,m2);
+  }
+}
+
+bool kh_verify_bf16_device(const bf16* actual,const bf16* expected,size_t n,float atol,float rtol,double max_nrms,const char* tag) {
+  unsigned long long* d_bad=nullptr;
+  double *d_e2=nullptr,*d_m2=nullptr;
+  KH_CHECK(cudaMalloc(&d_bad,sizeof(unsigned long long)));
+  KH_CHECK(cudaMalloc(&d_e2,sizeof(double)));
+  KH_CHECK(cudaMalloc(&d_m2,sizeof(double)));
+  KH_CHECK(cudaMemset(d_bad,0,sizeof(unsigned long long)));
+  KH_CHECK(cudaMemset(d_e2,0,sizeof(double)));
+  KH_CHECK(cudaMemset(d_m2,0,sizeof(double)));
+  int blks=int(std::min<size_t>((n+255)/256,4096));
+  kh_compare_bf16_kernel<<<blks,256>>>(actual,expected,n,atol,rtol,d_bad,d_e2,d_m2);
+  KH_CHECK(cudaGetLastError());
+  KH_CHECK(cudaDeviceSynchronize());
+  unsigned long long h_bad=0;
+  double h_e2=0.0,h_m2=0.0;
+  KH_CHECK(cudaMemcpy(&h_bad,d_bad,sizeof(h_bad),cudaMemcpyDeviceToHost));
+  KH_CHECK(cudaMemcpy(&h_e2,d_e2,sizeof(h_e2),cudaMemcpyDeviceToHost));
+  KH_CHECK(cudaMemcpy(&h_m2,d_m2,sizeof(h_m2),cudaMemcpyDeviceToHost));
+  KH_CHECK(cudaFree(d_bad));
+  KH_CHECK(cudaFree(d_e2));
+  KH_CHECK(cudaFree(d_m2));
+  double nrms=std::sqrt(h_e2/(h_m2+1e-30));
+  if(h_bad!=0||!std::isfinite(nrms)||nrms>max_nrms||!(h_m2>0.0)) {
+    fprintf(stderr,"%s failed verification: bad_elems=%llu nrms=%.6e mag2=%.6e\n",tag,h_bad,nrms,h_m2);
+    return false;
+  }
+  return true;
+}
+
 #ifdef KH_TEST_SOLUTION
-static bool verify_based_aux_shape(unsigned long smem) {
+bool verify_based_aux_shape(unsigned long smem) {
   const int B=3,H=14,N=1536;
   const size_t count=size_t(B)*H*N*64;
   auto q=alloc_raw<bf16>(size_t(B)*H*N*16,101,1.2f,0.10f,false);
@@ -81,80 +261,128 @@ static bool verify_based_aux_shape(unsigned long smem) {
   BasedLinearAttention(q,k,v,sol,B,H,N);
   KH_CHECK(cudaGetLastError());
   KH_CHECK(cudaDeviceSynchronize());
-  std::vector<bf16> expected(count),actual(count);
-  KH_CHECK(cudaMemcpy(expected.data(),o,count*sizeof(bf16),cudaMemcpyDeviceToHost));
-  KH_CHECK(cudaMemcpy(actual.data(),sol,count*sizeof(bf16),cudaMemcpyDeviceToHost));
-  double error2=0,magnitude2=0; bool ok=true;
   const float atol=0.15f*std::sqrt(float(N)/256.0f);
-  for(size_t i=0;i<count;++i) {
-    float x=float(actual[i]),y=float(expected[i]);
-    error2+=double(x-y)*(x-y); magnitude2+=double(y)*y;
-    if(!std::isfinite(x)||std::abs(x-y)>atol+0.06f*std::abs(y)) {
-      fprintf(stderr,"Aux shape (B=%d,H=%d,N=%d) incorrect at %zu: got %g expected %g\n",B,H,N,i,x,y);
-      ok=false; break;
-    }
-  }
-  if(ok && std::sqrt(error2/(magnitude2+1e-30))>0.01) {
-    fputs("Aux shape incorrect normalized RMS\n",stderr); ok=false;
-  }
+  bool ok=kh_verify_bf16_device(sol,o,count,atol,0.06f,0.01,"Aux shape (B=3,H=14,N=1536)");
   for(void* p:{(void*)q,(void*)k,(void*)v,(void*)o,(void*)sol,(void*)a0,(void*)a1,(void*)a2}) KH_CHECK(cudaFree(p));
   return ok;
 }
 #endif
+
+struct ShapeCase {
+  const char* label;
+  int B,H,N;
+  int corpus_start,corpus_len;
+  uint32_t seed;
+};
+
+}  // namespace
+
 int main(int argc,char** argv) {
-  int B=8,H=32,N=8192;
-  if(argc>=4) { B=atoi(argv[1]);H=atoi(argv[2]);N=atoi(argv[3]); }
-  if(B<=0||H<=0||H%2||N%256) { fputs("Require B>0, even H>0, N multiple of 256\n",stderr);return 1; }
   unsigned long smem=98000;
   KH_CHECK(cudaFuncSetAttribute(based_linear_attention,cudaFuncAttributeMaxDynamicSharedMemorySize,smem));
-#ifdef KH_TEST_SOLUTION
-  if(argc<4 && !verify_based_aux_shape(smem)) return 1;
-#endif
-  printf("\n=== tk_based: B=%d, H=%d, N=%d ===\n",B,H,N);
 
-  auto q=alloc<bf16>(size_t(B)*H*N*16,1,1.5f), k=alloc<bf16>(size_t(B)*H*N*16,2,1.5f);
-  auto v=alloc<bf16>(size_t(B)*H*N*64,3), o=alloc<bf16>(size_t(B)*H*N*64,4);
-  auto a0=alloc<bf16>(size_t(B)*H*64,5), a1=alloc<bf16>(size_t(B)*H*16*64,6), a2=alloc<bf16>(size_t(B)*H*256*64,7);
-  auto globals=based_init(q,k,v,o,a2,a1,a0,B,H,N);
-  auto reference=[&](){based_linear_attention<<<dim3(H,B),NUM_THREADS,smem>>>(globals);KH_CHECK(cudaGetLastError());};
-  kh_poison(o,size_t(B)*H*N*64*sizeof(bf16));
-  reference(); KH_CHECK(cudaDeviceSynchronize());
-  size_t count=size_t(B)*H*N*64;
-  std::vector<bf16> expected(count);
-  KH_CHECK(cudaMemcpy(expected.data(),o,count*sizeof(bf16),cudaMemcpyDeviceToHost));
-  for(auto x:expected) if(!std::isfinite(float(x))) {fputs("Nonfinite reference\n",stderr);return 1;}
-  if(argc==5) {
-    // Optional binary dump for an independent mathematical oracle.
-    std::ofstream file(argv[4],std::ios::binary);
-    uint64_t num=kh_buffers.size();file.write((char*)&num,8);
-    for(size_t i=0;i<num;++i) {
-      uint64_t bytes=kh_buffer_sizes[i];std::vector<char> data(bytes);
-      KH_CHECK(cudaMemcpy(data.data(),kh_buffers[i],bytes,cudaMemcpyDeviceToHost));
-      file.write((char*)&bytes,8);file.write(data.data(),bytes);
+  if(argc>=4) {
+    int B=atoi(argv[1]),H=atoi(argv[2]),N=atoi(argv[3]);
+    if(B<=0||H<=0||H%2||N%256) { fputs("Require B>0, even H>0, N multiple of 256\n",stderr);return 1; }
+    printf("\n=== tk_based: B=%d, H=%d, N=%d ===\n",B,H,N);
+    auto q=alloc<bf16>(size_t(B)*H*N*16,1,1.5f), k=alloc<bf16>(size_t(B)*H*N*16,2,1.5f);
+    auto v=alloc<bf16>(size_t(B)*H*N*64,3), o=alloc<bf16>(size_t(B)*H*N*64,4);
+    auto a0=alloc<bf16>(size_t(B)*H*64,5), a1=alloc<bf16>(size_t(B)*H*16*64,6), a2=alloc<bf16>(size_t(B)*H*256*64,7);
+    auto globals=based_init(q,k,v,o,a2,a1,a0,B,H,N);
+    auto reference=[&](){based_linear_attention<<<dim3(H,B),NUM_THREADS,smem>>>(globals);KH_CHECK(cudaGetLastError());};
+    size_t count=size_t(B)*H*N*64;
+    kh_poison(o,count*sizeof(bf16));
+    reference(); KH_CHECK(cudaDeviceSynchronize());
+    const float atol=0.15f*std::sqrt(float(N)/256.0f);
+    if(!kh_verify_bf16_device(o,o,count,atol,0.06f,0.01,"Reference finiteness")) return 1;
+    if(argc==5) {
+      std::ofstream file(argv[4],std::ios::binary);
+      uint64_t num=kh_buffers.size();file.write((char*)&num,8);
+      for(size_t i=0;i<num;++i) {
+        uint64_t bytes=kh_buffer_sizes[i];std::vector<char> data(bytes);
+        KH_CHECK(cudaMemcpy(data.data(),kh_buffers[i],bytes,cudaMemcpyDeviceToHost));
+        file.write((char*)&bytes,8);file.write(data.data(),bytes);
+      }
+      if(!file) {fputs("Failed to export oracle inputs\n",stderr);return 1;}
     }
-    if(!file) {fputs("Failed to export oracle inputs\n",stderr);return 1;}
-  }
 #ifdef KH_TEST_SOLUTION
-  bf16* sol=alloc<bf16>(count,99);
-  kh_poison(sol,count*sizeof(bf16));
-  auto solution=[&](){ BasedLinearAttention(q,k,v,sol,B,H,N); KH_CHECK(cudaGetLastError()); };
-  solution(); KH_CHECK(cudaDeviceSynchronize());
-  std::vector<bf16> actual(count);
-  KH_CHECK(cudaMemcpy(actual.data(),sol,count*sizeof(bf16),cudaMemcpyDeviceToHost));
-  double error2=0,magnitude2=0;
-  const float atol=0.15f*std::sqrt(float(N)/256.0f);
-  for(size_t i=0;i<count;++i) {
-    float x=float(actual[i]),y=float(expected[i]);
-    error2+=double(x-y)*(x-y);magnitude2+=double(y)*y;
-    if(!std::isfinite(x)||std::abs(x-y)>atol+0.06f*std::abs(y)) {
-      fprintf(stderr,"Incorrect at %zu: got %g expected %g\n",i,x,y);return 1;
-    }
-  }
-  if(std::sqrt(error2/(magnitude2+1e-30))>0.01) {fputs("Incorrect normalized RMS\n",stderr);return 1;}
-  if(!(std::getenv("KH_BENCHMARK")&&std::atoi(std::getenv("KH_BENCHMARK"))==0)&&argc<5) measure_pair(reference,solution);
+    bf16* sol=alloc<bf16>(count,99);
+    kh_poison(sol,count*sizeof(bf16));
+    auto solution=[&](){ BasedLinearAttention(q,k,v,sol,B,H,N); KH_CHECK(cudaGetLastError()); };
+    solution(); KH_CHECK(cudaDeviceSynchronize());
+    if(!kh_verify_bf16_device(sol,o,count,atol,0.06f,0.01,"Solution")) return 1;
+    if(!(std::getenv("KH_BENCHMARK")&&std::atoi(std::getenv("KH_BENCHMARK"))==0)&&argc<5) measure_pair(reference,solution);
 #else
-  if(!(std::getenv("KH_BENCHMARK")&&std::atoi(std::getenv("KH_BENCHMARK"))==0)&&argc<5) measure("Ref",reference);
+    if(!(std::getenv("KH_BENCHMARK")&&std::atoi(std::getenv("KH_BENCHMARK"))==0)&&argc<5) measure("Ref",reference);
 #endif
+    puts("Passed");
+    for(void* ptr:kh_buffers) KH_CHECK(cudaFree(ptr));
+    return 0;
+  }
+
+#ifdef KH_TEST_SOLUTION
+  if(!verify_based_aux_shape(smem)) return 1;
+#endif
+
+  RealMambaBankGPU bank;
+  bank.try_load();
+  const bool do_bench=!(std::getenv("KH_BENCHMARK")&&std::atoi(std::getenv("KH_BENCHMARK"))==0);
+
+  const ShapeCase cases[]={
+    {"prefill_16x32x16k",    16, 32, 16384,     0, 12288, 1201u},
+    {"longctx_8x32x32k",      8, 32, 32768, 12288, 12288, 2303u},
+    {"generalize_24x32x16k", 24, 32, 16384, 24576,  8192, 3407u},
+  };
+
+  for(const auto& c:cases) {
+    printf("\n=== tk_based_%s: B=%d, H=%d, N=%d ===\n",c.label,c.B,c.H,c.N);
+    size_t qk_cnt=size_t(c.B)*c.H*c.N*16;
+    size_t vo_cnt=size_t(c.B)*c.H*c.N*64;
+    bf16 *q=nullptr,*k=nullptr,*v=nullptr,*o=nullptr,*a0=nullptr,*a1=nullptr,*a2=nullptr;
+    KH_CHECK(cudaMalloc(&q,qk_cnt*sizeof(bf16)));
+    KH_CHECK(cudaMalloc(&k,qk_cnt*sizeof(bf16)));
+    KH_CHECK(cudaMalloc(&v,vo_cnt*sizeof(bf16)));
+    KH_CHECK(cudaMalloc(&o,vo_cnt*sizeof(bf16)));
+    KH_CHECK(cudaMalloc(&a0,size_t(c.B)*c.H*64*sizeof(bf16)));
+    KH_CHECK(cudaMalloc(&a1,size_t(c.B)*c.H*16*64*sizeof(bf16)));
+    KH_CHECK(cudaMalloc(&a2,size_t(c.B)*c.H*256*64*sizeof(bf16)));
+    if(bank.loaded) {
+      kh_build_based_real_inputs_kernel<<<2048,256>>>(
+          bank.d_Q,bank.d_K,bank.d_V,bank.T_bank,bank.H_bank,
+          c.corpus_start,c.corpus_len,q,k,v,c.B,c.H,c.N);
+    } else {
+      kh_build_based_fallback_inputs_kernel<<<2048,256>>>(q,k,v,c.B,c.H,c.N,c.seed);
+    }
+    KH_CHECK(cudaGetLastError());
+
+    auto globals=based_init(q,k,v,o,a2,a1,a0,c.B,c.H,c.N);
+    auto reference=[&](){based_linear_attention<<<dim3(c.H,c.B),NUM_THREADS,smem>>>(globals);KH_CHECK(cudaGetLastError());};
+
+    const float atol=bank.loaded ? 0.15f : std::max(0.15f,0.035f*std::sqrt(float(c.N)/256.0f));
+    kh_poison(o,vo_cnt*sizeof(bf16));
+    reference(); KH_CHECK(cudaDeviceSynchronize());
+    if(!kh_verify_bf16_device(o,o,vo_cnt,atol,0.06f,0.01,"Reference finiteness")) {
+      bank.release(); return 1;
+    }
+
+#ifdef KH_TEST_SOLUTION
+    bf16* sol=nullptr;
+    KH_CHECK(cudaMalloc(&sol,vo_cnt*sizeof(bf16)));
+    kh_poison(sol,vo_cnt*sizeof(bf16));
+    auto solution=[&](){ BasedLinearAttention(q,k,v,sol,c.B,c.H,c.N); KH_CHECK(cudaGetLastError()); };
+    solution(); KH_CHECK(cudaDeviceSynchronize());
+    if(!kh_verify_bf16_device(sol,o,vo_cnt,atol,0.06f,0.01,c.label)) {
+      KH_CHECK(cudaFree(sol)); bank.release(); return 1;
+    }
+    if(do_bench) measure_pair(reference,solution);
+    KH_CHECK(cudaFree(sol));
+#else
+    if(do_bench) measure("Ref",reference);
+#endif
+    for(void* p:{(void*)q,(void*)k,(void*)v,(void*)o,(void*)a0,(void*)a1,(void*)a2}) KH_CHECK(cudaFree(p));
+  }
+
+  bank.release();
   puts("Passed");
-  for(void* ptr:kh_buffers) KH_CHECK(cudaFree(ptr));
+  return 0;
 }

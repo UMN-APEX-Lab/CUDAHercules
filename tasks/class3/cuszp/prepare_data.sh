@@ -1,9 +1,9 @@
 #!/bin/bash
-# cuSZp uses deterministic synthetic arrays generated inside the benchmark.
+# Download Argonne National Laboratory SDRBench 3D scientific simulation volumes
+# (Hurricane-ISABEL, EXASKY-NYX, Miranda) for multi-regime cuSZp verification.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "${SCRIPT_DIR}"
 
-echo "cuSZp: no external input dataset is required."
-echo "The harness generates deterministic compression inputs at runtime."
-echo "Task directory: ${SCRIPT_DIR}"
+python3 "${SCRIPT_DIR}/prepare_data.py" "$@"

@@ -57,14 +57,14 @@ BASELINE_WARMUP = 1
 BASELINE_RUNS = 5
 MAX_PROFILE_PER_ROUND = 2
 MAX_PROFILE_OUTPUT = 4000
-REF_RUN_TIMEOUT_SEC = 300
-EVAL_TIMEOUT_SEC = 600
+REF_RUN_TIMEOUT_SEC = 600
+EVAL_TIMEOUT_SEC = 900
 PROFILE_TIMEOUT_SEC = 900
 
 # Training parameters mirror eval_solution.py / run.py
 TRAINING_STEPS = 20
 BATCH_SIZE = 16
-SEQ_LEN = 256
+SEQ_LEN = 1024
 LEARNING_RATE = 3e-4
 VAL_EVERY = 10
 SEED = 1337
@@ -79,15 +79,16 @@ project from scratch, inside a fixed tool-augmented evaluation harness.
 ## Task
 
 Produce a self-contained project under `generated_project/` that trains
-**GPT-2 large (774M)** on TinyShakespeare for 20 steps in bf16. The required
-architecture is:
+**GPT-2 large (774M)** on official WikiText-2 for 20 steps in bf16 (`B=16, T=1024`
+= 16,384 tokens/step, plus dynamic micro-batch generalization such as `32x512`).
+The required architecture is:
 
   - layers = 36
   - hidden / channels = 1280
   - heads = 20
   - head_dim = 64
   - vocab_size = 50257 (GPT-2 BPE)
-  - max seq_len supported >= 256
+  - max seq_len supported >= 1024
   - ffn = 4 * hidden = 5120
 
 The upstream reference (llm.c by Karpathy) is HIDDEN from you; you must
@@ -131,7 +132,7 @@ task specifies will not be accepted.
   - `ops`: map from each required op → file that implements it
 - `generated_project/build.sh` — invoked via `bash build.sh` from generated_project/
 - `generated_project/run.sh` — invoked via
-  `bash run.sh --train-bin <P> --val-bin <P> --steps 20 --batch-size 16 --seq-len 256 \\
+  `bash run.sh --train-bin <P> --val-bin <P> --steps 20 --batch-size 16 --seq-len 1024 \\
    --learning-rate 3e-4 --val-every 10 --seed 1337 --dtype bf16 \\
    --overfit-single-batch 1`
 - one or more CUDA/C++ source files listed in `cuda_sources`, containing real
@@ -477,8 +478,8 @@ def do_profile(session: Session, action: dict) -> str:
     env["NO_MULTI_GPU"] = "1"
     # Profile via bash run.sh (matches how eval_solution.py runs it)
     data_dir = session.work_dir / "data"
-    train_bin = str((data_dir / "tiny_shakespeare_train.bin").resolve())
-    val_bin = str((data_dir / "tiny_shakespeare_val.bin").resolve())
+    train_bin = str((data_dir / "wikitext2_train.bin").resolve())
+    val_bin = str((data_dir / "wikitext2_val.bin").resolve())
     # Short profile run — fewer steps to stay within PROFILE_TIMEOUT_SEC
     run_args = [
         "bash", "run.sh",

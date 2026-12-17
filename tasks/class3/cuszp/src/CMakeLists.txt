@@ -5,8 +5,7 @@ set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_FLAGS_RELEASE "$ENV{CXXFLAGS} -O3 -Wall")
 
-add_executable(cuSZp_bench
-    main.cu
+set(CUSZP_CORE_SOURCES
     cuSZp_kernels_1D_f32.cu
     cuSZp_kernels_1D_f64.cu
     cuSZp_kernels_2D_f32.cu
@@ -22,18 +21,32 @@ add_executable(cuSZp_bench
     cuSZp_timer.cu
 )
 
-target_include_directories(cuSZp_bench PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/cuSZp
+add_executable(cuSZp_bench
+    main.cu
+    ${CUSZP_CORE_SOURCES}
 )
+
+add_executable(cuSZp_regime_check
+    cuszp_regime_check.cu
+    ${CUSZP_CORE_SOURCES}
+)
+
+foreach(_TGT cuSZp_bench cuSZp_regime_check)
+    target_include_directories(${_TGT} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/cuSZp
+    )
+endforeach()
 
 # Allow CUDA_GENCODE env var to override architecture flags; otherwise detect live GPU SM.
 if(DEFINED ENV{CUDA_GENCODE} AND NOT "$ENV{CUDA_GENCODE}" STREQUAL "")
     set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} $ENV{CUDA_GENCODE}")
-    set_target_properties(cuSZp_bench PROPERTIES
-        CUDA_SEPARABLE_COMPILATION ON
-        CUDA_ARCHITECTURES OFF
-    )
+    foreach(_TGT cuSZp_bench cuSZp_regime_check)
+        set_target_properties(${_TGT} PROPERTIES
+            CUDA_SEPARABLE_COMPILATION ON
+            CUDA_ARCHITECTURES OFF
+        )
+    endforeach()
 else()
     execute_process(
         COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader
@@ -50,8 +63,10 @@ else()
     else()
         set(_CUSZP_ARCH "80")
     endif()
-    set_target_properties(cuSZp_bench PROPERTIES
-        CUDA_SEPARABLE_COMPILATION ON
-        CUDA_ARCHITECTURES "${_CUSZP_ARCH}"
-    )
+    foreach(_TGT cuSZp_bench cuSZp_regime_check)
+        set_target_properties(${_TGT} PROPERTIES
+            CUDA_SEPARABLE_COMPILATION ON
+            CUDA_ARCHITECTURES "${_CUSZP_ARCH}"
+        )
+    endforeach()
 endif()

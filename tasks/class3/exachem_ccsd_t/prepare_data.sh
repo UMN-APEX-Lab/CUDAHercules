@@ -1,9 +1,9 @@
 #!/bin/bash
-# ExaChem CCSD(T) uses deterministic tensor fixtures embedded in the harness.
+# Download PubChem 3D pharmaceutical SDFs (Caffeine CID 2519, Ibuprofen CID 3672,
+# Aspirin CID 2244) and generate converged PySCF RHF-CCSD spin-orbital .exabin fixtures.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "${SCRIPT_DIR}"
 
-echo "exachem_ccsd_t: no external input dataset is required."
-echo "The benchmark driver creates deterministic CCSD(T) tensor cases at runtime."
-echo "Task directory: ${SCRIPT_DIR}"
+python3 "${SCRIPT_DIR}/prepare_data.py" "$@"

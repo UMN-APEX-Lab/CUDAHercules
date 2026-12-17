@@ -100,24 +100,26 @@ For d<D/2: out[...,d]=bf16(x[...,d]*cos[pos,d] - x[...,d+D/2]*sin[pos,d]);
 out[...,d+D/2]=bf16(x[...,d+D/2]*cos[pos,d] + x[...,d]*sin[pos,d]).
 Position tables encode position IDs 8192..24575. Do not pair adjacent elements. All heads have independent inputs.''',
 'BasedLinearAttention':'''Based Taylor linear attention (unnormalized), BF16 contiguous inputs/output.
-Q,K [B=8,H=32,N=8192,16], V/O [B,H,N,64]. For j<=i let x=dot(Q_i,K_j)/sqrt(16).
+Q,K [B,H,N,16], V/O [B,H,N,64] with B>0, even H>0, and N a multiple of 256. For j<=i let x=dot(Q_i,K_j)/sqrt(16).
 O_i=sum_{j<=i}(1+x+x*x/2)*V_j. There is no denominator or softmax; include the constant, linear and quadratic terms.
-Accumulate in fp32 and round output to BF16. Inputs are generated independently for every batch/head.''',
-'HedgehogAttention':'''Hedgehog hybrid normalized attention, BF16 Q,K,V,O[B=8,H=32,N=8192,128].
+Accumulate in fp32 and round output to BF16. Timed evaluation sweeps multiple long-context prefill shapes exceeding H200's 50 MB L2 cache (e.g., B=8..24, H=32, N=16384..32768, plus auxiliary correctness shapes), populated from real pretrained sequence model projections when staged.''',
+'HedgehogAttention':'''Hedgehog hybrid normalized attention, BF16 Q,K,V,O[B,H,N,128] with B>0, even H>0, and N a multiple of 256.
 Q_map,K_map are BF16 [H,128,64]. phi(x,map)=concat(softmax(x@map),softmax(-(x@map))).
 For query i, window keys are max(0,64*floor(i/64)-64)..i (previous and current 64-token blocks).
 Window weights = beta[h]*exp(dot(Q_i,K_j)/sqrt(128)-max_window_logit_i).
 For older keys use alpha[h]*dot(phi(Q_i,Q_map),phi(K_j,K_map)); alpha/beta are positive fp32 [H].
 Normalize by the sum of all window and linear weights (+1e-6), multiply V and round O to BF16.
-Accumulate in fp32. The reference uses BF16 tensor-core intermediates; the published tolerance accounts for their rounding.''',
-'LinearAttention':'''Exponentially decayed causal linear attention, BF16 Q,K,V,O[B=4,H=32,N=16384,D=128], slopes positive fp32 [H].
+Accumulate in fp32. Timed evaluation sweeps multiple long-context prefill shapes exceeding H200's 50 MB L2 cache (e.g., B=4..16, H=32, N=8192..32768, plus auxiliary correctness shapes). The reference uses BF16 tensor-core intermediates; the published tolerance accounts for their rounding.''',
+'LinearAttention':'''Exponentially decayed causal linear attention, BF16 Q,K,V,O[B,H,N,D=128], slopes positive fp32 [H], with B>0, even H>0, and N a multiple of 256.
 O_i=sum_{j<=i} exp(-slopes[h]*(i-j))*dot(Q_i,K_j)*V_j. No softmax, normalization or 1/sqrt(D) scale.
-Accumulate in fp32, round output to BF16. O is output-only even though the reference internally zeros its TMA-reduction destination.''',
+Accumulate in fp32, round output to BF16. O is output-only even though the reference internally zeros its TMA-reduction destination.
+Timed evaluation sweeps multiple long-context prefill shapes exceeding H200's 50 MB L2 cache (e.g., B=4..16, H=32, N=16384..65536, plus auxiliary correctness shapes) with Lightning-Attention-2 geometric head decay slopes and real pretrained sequence projections when staged.''',
 'Mamba2Forward':'''Mamba2 SSD state-128, single shared Q/K group variant.
-Q,K BF16 [B=8,1,N=8192,128], V/O BF16 [B,H=80,N,64], A fp32 negative log-decays [B,H,N].
+Q,K BF16 [B,1,N,128], V/O BF16 [B,H,N,64], A fp32 negative log-decays [B,H,N] with B>0, even H>0, and N a multiple of 256.
 State_(-1)=0; State_t=exp(A_t)*State_(t-1)+outer(K_t,V_t); O_t=Q_t@State_t.
 Thus O_t=sum_{j<=t} dot(Q_t,K_j)*exp(sum_{u=j+1..t} A_u)*V_j. No additional softmax or scale.
-Accumulate in fp32, round output to BF16. Q/K are shared across heads; A/V are not.''',
+Accumulate in fp32, round output to BF16. Q/K are shared across heads; A/V are not.
+Timed evaluation sweeps multiple long-context prefill shapes exceeding H200's 50 MB L2 cache (e.g., B=8..32, H=64..80, N=16384..32768, plus auxiliary correctness shapes), populated from real pretrained Mamba-2 2.7B sequence projections and selective state-space log-decays when staged.''',
 }
 API_RE=r'(?m)^(?:cudaError_t|void)\s+(Hopper\w+|Bf16Gemm|Fp8GemmScaled|Fp8Gemm|FusedRotary|solution_mqa_logits|BasedLinearAttention|HedgehogAttention|LinearAttention|Mamba2Forward)\s*\([^)]*\)\s*\{'
 
